@@ -13,8 +13,9 @@ import (
 // exception is a complete, unanswered TLS ClientHello before any other
 // upstream bytes. Buffered application bytes stay local until the choice
 // is final. No TLS termination, certificate handling or payload logging.
-func (s *Server) tunnel(client net.Conn, input *bufio.Reader, address string, socks bool) {
+func (s *Server) tunnel(client net.Conn, input *bufio.Reader, address string, socks bool, from origin) {
 	r := s.plan(s.ctx, "tcp", address)
+	r.from = from
 	upstream := r.next()
 	if upstream == nil {
 		if socks {

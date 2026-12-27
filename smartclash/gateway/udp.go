@@ -18,6 +18,7 @@ import (
 // peer IP and a single source port. A slow name or core handshake cannot
 // delay unrelated datagrams on the same association.
 type association struct {
+	from   origin
 	s      *Server
 	socket *net.UDPConn
 	ctx    context.Context
@@ -26,19 +27,21 @@ type association struct {
 	wg     sync.WaitGroup
 }
 
-func (s *Server) associate(control net.Conn, r *bufio.Reader, port int) {
-	socket, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+func (s *Server) associate(control net.Conn, r *bufio.Reader, port int, from origin) {
+	ip := control.LocalAddr().(*net.TCPAddr).IP.To4()
+	socket, err := net.ListenUDP("udp4", &net.UDPAddr{IP: ip})
 	if err != nil {
 		socksReply(control, 1, 0)
 		return
 	}
 	defer socket.Close()
-	if socksReply(control, 0, socket.LocalAddr().(*net.UDPAddr).Port) != nil {
+	bound := socket.LocalAddr().(*net.UDPAddr).Port
+	if _, err := control.Write([]byte{5, 0, 0, 1, ip[0], ip[1], ip[2], ip[3], byte(bound >> 8), byte(bound)}); err != nil {
 		return
 	}
 	_ = control.SetDeadline(time.Time{})
 	ctx, cancel := context.WithCancel(s.ctx)
-	a := &association{s: s, socket: socket, ctx: ctx, flows: make(map[string]chan []byte)}
+	a := &association{s: s, from: from, socket: socket, ctx: ctx, flows: make(map[string]chan []byte)}
 	defer a.wg.Wait()
 	defer cancel()
 	a.wg.Go(func() {
@@ -111,6 +114,7 @@ func (a *association) flow(address string, client netip.AddrPort, header []byte,
 	case initial = <-q:
 	}
 	r := a.s.plan(a.ctx, "udp", address)
+	r.from = a.from
 	_, p, _ := net.SplitHostPort(address)
 	probe := recognizable(p, initial)
 	if r.trial && !probe {

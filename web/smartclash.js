@@ -87,6 +87,14 @@ const smartClashDesk = (() => {
           minute: '2-digit',
         })
       : '—'
+  const logClock = new Intl.DateTimeFormat('zh-CN', {
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hourCycle: 'h23',
+  })
   const gb = (n) => (n / 1073741824).toFixed(1) + ' GB'
   const now = () => Date.now() / 1000
   const inList = (xs, x) => xs?.includes(x)
@@ -131,6 +139,7 @@ const smartClashDesk = (() => {
     ticket,
     editorCount,
     traceTarget,
+    logQuery,
     latest
   async function call(body = null, query = '') {
     const endpoint = 'smartclash' + query
@@ -160,7 +169,7 @@ const smartClashDesk = (() => {
     session = new AbortController()
     root.classList.add('sc-app')
     tab = 'groups'
-    selected = search = ''
+    selected = search = logQuery = ''
     sort = 'original'
     limit = 60
     demo = dirty = busy = polling = false
@@ -230,6 +239,7 @@ const smartClashDesk = (() => {
           data.testing !== d.testing ||
           data.progress !== d.progress ||
           data.events?.at(-1)?.at !== d.events?.at(-1)?.at ||
+          data.events?.at(-1)?.atMs !== d.events?.at(-1)?.atMs ||
           data.chosen.node !== d.chosen.node ||
           Object.keys(d.samples).some((id) => data.samples[id]?.at !== d.samples[id].at)
         data = { ...data, ...d, pinned: d.pinned, until: d.until }
@@ -704,7 +714,11 @@ const smartClashDesk = (() => {
   function tracePage(p) {
     p.innerHTML = `<div class="sc-section"><h3>选线预演</h3><small>仅根据已保存的策略、缓存和测速判断，不访问输入的地址。实际结果还取决于 DNS 和直连状态。</small></div>
  <form id="sc-trace" class="sc-flex">${inp('host', traceTarget, 'required placeholder="域名或 IP"')}${number('port', 443, 1, 65535)}${select('transport', { tcp: 'TCP', udp: 'UDP' }, 'tcp')}<button class="sc-btn sc-main" type="submit">预演</button></form><div id="sc-answer"></div>
- <div class="sc-wide sc-section"><h3>最近记录</h3>${btn('clear', '清空记录与记忆')}</div><div id="sc-log"></div>`
+ <div class="sc-wide sc-section sc-log-tools"><h3>最近记录</h3>
+ <div class="sc-find"><label>${icon('search')}<input type="search" id="sc-log-search" aria-label="搜索连接记录" placeholder="搜索设备、站点、协议、端口或节点" value="${esc(logQuery)}"></label></div>
+ ${btn('clear', '清空记录与记忆')}</div>
+ <small>耗时从本次建连开始，计至收到首个响应或失败。一次访问可能有多次尝试。</small>
+ <div id="sc-log"></div>`
     q('#sc-trace').onsubmit = async (e) => {
       e.preventDefault()
       const f = new FormData(e.target)
@@ -735,17 +749,37 @@ const smartClashDesk = (() => {
     }
     paintLog()
   }
+  function logSource(e) {
+    if (!e.site) return ''
+    if (e.source === 'local') return '本机'
+    if (e.source === 'tailscale') return 'Tailscale · ' + (e.device || '未识别设备')
+    return '来源未知'
+  }
   function paintLog() {
+    const query = logQuery.trim().toLowerCase()
+    const events = data.events || []
+    const rows = []
+    for (let i = events.length - 1; i >= 0 && rows.length < 60; i--) {
+      const e = events[i]
+      const site = e.site || 'SmartClash'
+      const source = logSource(e)
+      const node = e.node ? nodes.get(e.node)?.name || '已移除的节点' : ''
+      const protocol = [e.network?.toUpperCase(), e.port].filter(Boolean).join(' ')
+      if (query && ![site, source, node, protocol, e.reason].some((v) => v?.toLowerCase().includes(query)))
+        continue
+      const at = e.atMs || e.at * 1000
+      const time = at ? logClock.format(at) : '—'
+      const ms = e.ms > 0 ? e.ms + ' ms' : e.site && e.ms === 0 ? '<1 ms' : ''
+      const detail = [protocol, ms].filter(Boolean).join(' · ')
+      rows.push(`<div class="sc-entry">
+ <small class="sc-stamp"><time>${time}</time><span>${esc(detail)}</span></small>
+ <div><b>${esc(site)}</b><small class="${e.ok ? '' : 'sc-warn'}">${esc(e.reason)}</small></div>
+ <div class="sc-path"><span>${esc(source)}</span><small>${esc(node)}</small></div>
+</div>`)
+    }
     q('#sc-log').innerHTML =
-      `<div class="sc-stats"><span>直连成功 <b>${data.direct}</b></span><span>代理成功 <b>${data.proxied}</b></span><span>失败记录 <b>${data.failed}</b></span></div>` +
-      ((data.events || [])
-        .slice(-60)
-        .reverse()
-        .map(
-          (e) =>
-            `<div class="sc-entry"><small>${when(e.at)}</small><div><b>${esc(e.site || 'SmartClash')}</b><small class="${e.ok ? '' : 'sc-warn'}">${esc(e.reason)}</small></div><span>${esc(nodes.get(e.node)?.name || '')} ${e.ms ? e.ms + ' ms' : ''}</span></div>`,
-        )
-        .join('') || no('尚无事件，实际连接记录只保留在内存中。'))
+      `<div class="sc-stats"><span>直连成功 <b>${data.direct}</b></span><span>代理成功 <b>${data.proxied}</b></span><span>失败尝试 <b>${data.failed}</b></span></div>` +
+      (rows.join('') || no(query ? '没有符合条件的记录' : '尚无事件，实际连接记录只保留在内存中。'))
   }
   function settingsPage(el) {
     const p = data.preferences
@@ -816,6 +850,10 @@ const smartClashDesk = (() => {
   function input(e) {
     const t = e.target
     if (t.closest('.sc-settings')) dirty = true
+    if (t.id === 'sc-log-search') {
+      logQuery = t.value
+      paintLog()
+    }
     if (t.id === 'sc-search') {
       limit = 60
       search = t.value

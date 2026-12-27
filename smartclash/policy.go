@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -238,12 +239,17 @@ type memory struct {
 	until int64
 }
 type logEntry struct {
-	At     int64  `json:"at"`
-	Site   string `json:"site"`
-	Node   string `json:"node"`
-	Reason string `json:"reason"`
-	OK     bool   `json:"ok"`
-	MS     int64  `json:"ms"`
+	At      int64  `json:"at"`
+	AtMS    int64  `json:"atMs,omitempty"`
+	Site    string `json:"site"`
+	Network string `json:"network,omitempty"`
+	Port    uint16 `json:"port,omitempty"`
+	Source  string `json:"source,omitempty"`
+	Device  string `json:"device,omitempty"`
+	Node    string `json:"node"`
+	Reason  string `json:"reason"`
+	OK      bool   `json:"ok"`
+	MS      int64  `json:"ms"`
 }
 type routeKey struct{ group, node string }
 type streak struct {
@@ -520,11 +526,15 @@ func (r *router) ranks(g Group, udp bool, now int64) []rank {
 	return rows
 }
 func domain(address string) string {
-	h, _, e := net.SplitHostPort(address)
+	h, _ := destination(address)
+	return h
+}
+func destination(address string) (string, string) {
+	h, port, e := net.SplitHostPort(address)
 	if e != nil {
 		h = address
 	}
-	return strings.TrimSuffix(strings.ToLower(h), ".")
+	return strings.TrimSuffix(strings.ToLower(h), "."), port
 }
 
 type decision struct {
@@ -637,10 +647,15 @@ func (r *router) log(msg string, ok bool) {
 	r.add(logEntry{At: time.Now().Unix(), Reason: msg, OK: ok})
 }
 func (r *router) report(e gateway.Event) {
-	now := time.Now().Unix()
-	host := domain(e.Address)
+	host, port := destination(e.Address)
+	n, err := strconv.ParseUint(port, 10, 16)
+	if err != nil {
+		n = 0
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	at := time.Now()
+	now := at.Unix()
 	if !e.OK {
 		r.failed++
 	} else if e.Node == "" {
@@ -664,5 +679,9 @@ func (r *router) report(e gateway.Event) {
 		}
 		r.faults[faultPrefix(e.Network, e.Address)+e.Node] = memory{e.Node, now + 45}
 	}
-	r.add(logEntry{now, host, e.Node, e.Reason, e.OK, e.Duration.Milliseconds()})
+	r.add(logEntry{
+		At: at.Unix(), AtMS: at.UnixMilli(), Site: host,
+		Network: e.Network, Port: uint16(n), Source: e.Source, Device: e.Device,
+		Node: e.Node, Reason: e.Reason, OK: e.OK, MS: e.Duration.Milliseconds(),
+	})
 }

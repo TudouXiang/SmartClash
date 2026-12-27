@@ -24,7 +24,7 @@ func (s *Server) handle(client net.Conn) {
 	}
 	if start[0] == 5 {
 		input.N = math.MaxInt64
-		s.socks(client, r)
+		s.socks(client, r, nil)
 		return
 	}
 	req, err := http.ReadRequest(r)
@@ -40,7 +40,7 @@ func (s *Server) handle(client net.Conn) {
 			problem(client, "400 Bad Request")
 			return
 		}
-		s.tunnel(client, r, addr, false)
+		s.tunnel(client, r, addr, false, origin{})
 		return
 	}
 	if req.URL.Scheme != "http" || req.URL.Host == "" || req.Header.Get("Upgrade") != "" {
@@ -118,19 +118,57 @@ func (s *Server) forward(client net.Conn, req *http.Request, address string) {
 	_ = resp.Write(client)
 }
 
-// RFC 1928 SOCKS5, no authentication on the loopback listener.
-func (s *Server) socks(client net.Conn, r *bufio.Reader) {
+// The origin belongs to one tunnel or UDP control connection, never to a
+// destination, route entry, HTTP header, or the last active Tailscale peer.
+type origin struct {
+	tailnet bool
+	device  string
+}
+
+// RFC 1929 is mandatory on the relay socket. No failure can fall back to
+// the unauthenticated mixed listener. The opaque credentials stay here.
+func authenticateExit(r io.Reader, auth exitAuth) (string, bool) {
+	var b [2 + 32 + 1 + 64]byte
+	if _, err := io.ReadFull(r, b[:2]); err != nil || b[0] != 1 || b[1] != 32 {
+		return "", false
+	}
+	if _, err := io.ReadFull(r, b[2:35]); err != nil || b[34] != 64 {
+		return "", false
+	}
+	if _, err := io.ReadFull(r, b[35:]); err != nil {
+		return "", false
+	}
+	return auth(string(b[2:34]), string(b[35:]))
+}
+
+func (s *Server) socks(client net.Conn, r *bufio.Reader, auth exitAuth) {
+	var from origin
+	method := byte(0)
+	if auth != nil {
+		method = 2
+	}
 	var b [255]byte
 	if _, err := io.ReadFull(r, b[:2]); err != nil || b[0] != 5 {
 		return
 	}
 	methods := b[:int(b[1])]
-	if _, err := io.ReadFull(r, methods); err != nil || !bytes.Contains(methods, []byte{0}) {
+	if _, err := io.ReadFull(r, methods); err != nil || bytes.IndexByte(methods, method) < 0 {
 		_, _ = client.Write([]byte{5, 255})
 		return
 	}
-	if _, err := client.Write([]byte{5, 0}); err != nil {
+	if _, err := client.Write([]byte{5, method}); err != nil {
 		return
+	}
+	if auth != nil {
+		device, ok := authenticateExit(r, auth)
+		if !ok {
+			_, _ = client.Write([]byte{1, 1})
+			return
+		}
+		if _, err := client.Write([]byte{1, 0}); err != nil {
+			return
+		}
+		from = origin{tailnet: true, device: device}
 	}
 	if _, err := io.ReadFull(r, b[:3]); err != nil || b[0] != 5 || b[2] != 0 {
 		return
@@ -148,9 +186,9 @@ func (s *Server) socks(client net.Conn, r *bufio.Reader) {
 			socksReply(client, 8, 0)
 			return
 		}
-		s.tunnel(client, r, address, true)
+		s.tunnel(client, r, address, true, from)
 	case 3:
-		s.associate(client, r, p)
+		s.associate(client, r, p, from)
 	default:
 		socksReply(client, 7, 0)
 	}

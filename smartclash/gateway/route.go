@@ -79,6 +79,7 @@ func endpoint(host, port string) (string, error) {
 var errAddress = errors.New("目标地址无效")
 
 type attempt struct {
+	from                  origin
 	s                     *Server
 	cfg                   *Config
 	network, address, key string
@@ -165,7 +166,11 @@ func (s *Server) self(ip netip.Addr, p string) bool {
 }
 func (r *attempt) report(ok bool, reason string) {
 	if r.cfg.Report != nil && r.parent.Err() == nil {
-		r.cfg.Report(Event{Network: r.network, Address: r.address, Node: r.node, OK: ok, Reason: reason, Duration: time.Since(r.timeStarted)})
+		source := "local"
+		if r.from.tailnet {
+			source = "tailscale"
+		}
+		r.cfg.Report(Event{Source: source, Device: r.from.device, Network: r.network, Address: r.address, Node: r.node, OK: ok, Reason: reason, Duration: time.Since(r.timeStarted)})
 	}
 }
 func (r *attempt) dialDirect() net.Conn {
@@ -194,6 +199,13 @@ func (r *attempt) dialDirect() net.Conn {
 // single validated, unanswered TLS ClientHello). A proxy-only route never
 // silently falls through to direct for a public destination.
 func (r *attempt) next() net.Conn {
+	// SNI might replace a public IP with a name that resolves to a local
+	// service. A forwarded connection must not become a private dial.
+	if r.from.tailnet && r.local {
+		r.timeStarted = time.Now()
+		r.report(false, "出口不转发内网或管理目标")
+		return nil
+	}
 	if !r.attempted && (r.directOnly || r.cfg.Mode == "auto" && !r.cached && !r.trial) {
 		if c := r.dialDirect(); c != nil {
 			return c

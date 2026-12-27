@@ -3,9 +3,12 @@
 package gateway
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"net"
+	"os"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -25,15 +28,17 @@ type Config struct {
 
 type Event struct {
 	Network, Address, Node, Reason string
+	Source, Device                 string
 	OK                             bool
 	Duration                       time.Duration
 }
 
 type Server struct {
 	listener      net.Listener
+	exitListener  net.Listener
 	ctx           context.Context
 	cancel        context.CancelFunc
-	done          chan struct{}
+	workers       sync.WaitGroup
 	config        atomic.Pointer[Config]
 	mu            sync.Mutex
 	routes        map[string]entry
@@ -55,7 +60,16 @@ type entry struct {
 	slot  int
 }
 
+type exitAuth func(username, password string) (device string, ok bool)
+
 func Start(port int, cfg Config) (*Server, error) {
+	if runtime.GOOS == "linux" && os.Getenv("SMARTCLASH_EXIT_RELAY") == "1" {
+		return start(port, cfg, exitIdentity)
+	}
+	return start(port, cfg, nil)
+}
+
+func start(port int, cfg Config, auth exitAuth) (*Server, error) {
 	if port < 0 || port > 65535 {
 		return nil, errors.New("代理端口超出有效范围")
 	}
@@ -65,12 +79,26 @@ func Start(port int, cfg Config) (*Server, error) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Server{
-		listener: ln, ctx: ctx, cancel: cancel, done: make(chan struct{}),
+		listener: ln, ctx: ctx, cancel: cancel,
 		routes: make(map[string]entry), datagramSlots: make(chan struct{}, 256),
 		lookup: net.DefaultResolver.LookupIP, direct: (&net.Dialer{}).DialContext,
 	}
 	s.Update(cfg)
-	go s.accept()
+	// A separate loopback address keeps legacy mixed-port clients (including
+	// clients offering both RFC 1928 methods) independent of exit attribution.
+	if auth != nil {
+		relay, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 2), Port: s.Port()})
+		if err != nil {
+			ln.Close()
+			cancel()
+			return nil, errors.New("无法监听本机出口中继端口")
+		}
+		s.exitListener = relay
+		s.workers.Go(func() {
+			s.accept(relay, func(c net.Conn) { s.socks(c, bufio.NewReader(c), auth) })
+		})
+	}
+	s.workers.Go(func() { s.accept(ln, s.handle) })
 	return s, nil
 }
 
@@ -78,7 +106,10 @@ func (s *Server) Port() int { return s.listener.Addr().(*net.TCPAddr).Port }
 func (s *Server) Close() {
 	s.cancel()
 	s.listener.Close()
-	<-s.done
+	if s.exitListener != nil {
+		s.exitListener.Close()
+	}
+	s.workers.Wait()
 }
 func (s *Server) Clear() {
 	s.mu.Lock()
@@ -158,13 +189,12 @@ func (s *Server) remember(cfg *Config, key string, ttl time.Duration, trial bool
 	s.routes[key] = e
 }
 
-func (s *Server) accept() {
-	defer close(s.done)
+func (s *Server) accept(ln net.Listener, handle func(net.Conn)) {
 	var wg sync.WaitGroup
 	defer wg.Wait()
 	slots := make(chan struct{}, 512)
 	for {
-		c, err := s.listener.Accept()
+		c, err := ln.Accept()
 		if err != nil {
 			return
 		}
@@ -176,7 +206,7 @@ func (s *Server) accept() {
 				stop := context.AfterFunc(s.ctx, func() { c.Close() })
 				defer stop()
 				_ = c.SetDeadline(time.Now().Add(15 * time.Second))
-				s.handle(c)
+				handle(c)
 			})
 		default:
 			c.Close()

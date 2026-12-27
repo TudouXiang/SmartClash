@@ -1,6 +1,7 @@
 package smartclash
 
 import (
+	"encoding/json"
 	"fmt"
 	"slices"
 	"smartclash.app/smartclash/feed"
@@ -8,6 +9,44 @@ import (
 	"testing"
 	"time"
 )
+
+func TestRouteLogDetails(t *testing.T) {
+	r := newRouter(compile(setupPolicy(2)))
+	r.report(gateway.Event{
+		Network: "udp", Address: "[240e:960:200:80::26]:443", Source: "tailscale",
+		Device: "DemoPC", Node: "0", Duration: 2006 * time.Millisecond,
+	})
+	r.report(gateway.Event{Network: "tcp", Address: "EXAMPLE.org.:8443", Source: "local", OK: true})
+	r.report(gateway.Event{Network: "tcp", Address: "2001:db8::1"})
+	r.log("系统事件", true)
+	raw, err := json.Marshal(r.events)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var events []map[string]any
+	if err := json.Unmarshal(raw, &events); err != nil || len(events) != 4 {
+		t.Fatalf("invalid log: %v %s", err, raw)
+	}
+	udp, tcp, legacy, system := events[0], events[1], events[2], events[3]
+	if udp["network"] != "udp" || udp["site"] != "240e:960:200:80::26" || udp["port"] != 443. ||
+		udp["source"] != "tailscale" || udp["device"] != "DemoPC" || udp["ms"] != 2006. {
+		t.Error(udp)
+	}
+	atMS, _ := udp["atMs"].(float64)
+	if atMS <= 0 || int64(atMS)/1000 != r.events[0].At {
+		t.Error(udp)
+	}
+	if tcp["network"] != "tcp" || tcp["site"] != "example.org" || tcp["port"] != 8443. ||
+		tcp["source"] != "local" || tcp["device"] != nil {
+		t.Error(tcp)
+	}
+	if legacy["site"] != "2001:db8::1" || legacy["port"] != nil || legacy["source"] != nil {
+		t.Error(legacy)
+	}
+	if system["network"] != nil || system["port"] != nil || system["source"] != nil || system["device"] != nil {
+		t.Error(system)
+	}
+}
 
 func setupPolicy(size int) config {
 	c := initial(17890)
