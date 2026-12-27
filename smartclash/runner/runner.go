@@ -12,13 +12,10 @@ import (
 	"maps"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"strconv"
-	"strings"
 	"sync"
 	"time"
 )
@@ -292,32 +289,4 @@ func (c *Core) ready(ctx context.Context) bool {
 	}
 	conn.Close()
 	return true
-}
-
-// Delay accepts an operator-selected, trusted target, not arbitrary browser
-// input. No controller or subscription credentials are sent to that target.
-func (c *Core) Delay(ctx context.Context, id, targetURL string) (time.Duration, error) {
-	if !c.Alive() {
-		return 0, errNode
-	}
-	if _, ok := c.users[id]; !ok {
-		return 0, errNode
-	}
-	u, err := url.Parse(targetURL)
-	if err != nil || u.User != nil || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") || strings.ContainsAny(targetURL, "\r\n") {
-		return 0, errDelay
-	}
-	ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
-	defer cancel()
-	deadline, _ := ctx.Deadline()
-	timeout := max(1, min(5000, time.Until(deadline).Milliseconds()))
-	q := url.Values{"url": {targetURL}, "timeout": {strconv.FormatInt(timeout, 10)}, "expected": {"200-399/401"}}
-	var reply struct{ Delay *uint16 }
-	if !c.get(ctx, "/proxies/sc-"+id+"/delay?"+q.Encode(), &reply) || reply.Delay == nil {
-		if ctx.Err() != nil {
-			return 0, ctx.Err()
-		}
-		return 0, errDelay
-	}
-	return time.Duration(max(*reply.Delay, 1)) * time.Millisecond, nil
 }

@@ -222,14 +222,16 @@ func (p *plan) orderFor(host string) ([]string, string) {
 }
 
 type health struct {
-	MS      int   `json:"ms"`
-	Jitter  int   `json:"jitter"`
-	At      int64 `json:"at"`
-	Fails   int   `json:"fails"`
-	Success int   `json:"success"`
-	Samples int   `json:"samples"`
-	History []int `json:"history"`
-	Avoid   int64 `json:"avoid"`
+	Median  int    `json:"median,omitempty"`
+	Reason  string `json:"reason,omitempty"`
+	MS      int    `json:"ms"`
+	Jitter  int    `json:"jitter"`
+	At      int64  `json:"at"`
+	Fails   int    `json:"fails"`
+	Success int    `json:"success"`
+	Samples int    `json:"samples"`
+	History []int  `json:"history"`
+	Avoid   int64  `json:"avoid"`
 }
 type memory struct {
 	id    string
@@ -265,7 +267,8 @@ type router struct {
 	updates                 uint64
 	mu                      sync.Mutex
 	plan                    *plan
-	samples                 map[string]health
+	samples                 map[string]health // active target, also projected by the API
+	byTarget                map[string]map[string]health
 	streaks                 map[routeKey]streak
 	sites                   map[string]memory
 	faults                  map[string]memory
@@ -276,28 +279,74 @@ type router struct {
 }
 
 func newRouter(p *plan) *router {
-	return &router{plan: p, samples: map[string]health{}, streaks: map[routeKey]streak{}, sites: map[string]memory{}, faults: map[string]memory{}, cache: map[orderKey]rankCache{}}
+	samples := map[string]health{}
+	return &router{
+		plan: p, samples: samples, byTarget: map[string]map[string]health{p.p.Target: samples},
+		streaks: map[routeKey]streak{}, sites: map[string]memory{}, faults: map[string]memory{}, cache: map[orderKey]rankCache{},
+	}
 }
+
+// Treat an inactive probe target like an unmeasured one when its last round
+// has expired. A fresh round may then start a new streak without stale votes.
+func (p *plan) freshness() int64 {
+	return int64(max(180, p.p.Interval*6))
+}
+
 func (r *router) reset(p *plan) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	now := time.Now().Unix()
+	ttl := min(p.freshness(), r.plan.freshness())
+	// Each built-in target has an independent, bounded node history. Prune
+	// removed nodes even on inactive targets before an undo can re-add them.
+	for _, samples := range r.byTarget {
+		for id, h := range samples {
+			if _, ok := p.nodes[id]; !ok {
+				delete(samples, id)
+			} else if h.At == 0 || now-h.At > ttl {
+				if h.Avoid > now {
+					samples[id] = health{Avoid: h.Avoid}
+				} else {
+					delete(samples, id)
+				}
+			}
+		}
+	}
 	if p.p.Target != r.plan.p.Target {
-		clear(r.samples)
+		next := r.byTarget[p.p.Target]
+		if next == nil {
+			next = map[string]health{}
+			r.byTarget[p.p.Target] = next
+		}
+		// Avoid is a manual, node-wide decision. Keep a single copy in the
+		// active view so that lifting it will also take effect on return.
+		for id, h := range r.samples {
+			if h.Avoid == 0 {
+				continue
+			}
+			if h.Avoid > now {
+				dst := next[id]
+				dst.Avoid = h.Avoid
+				next[id] = dst
+			}
+			h.Avoid = 0
+			if h.At == 0 {
+				delete(r.samples, id)
+			} else {
+				r.samples[id] = h
+			}
+		}
+		r.samples = next
 	}
 	r.plan = p
 	clear(r.streaks)
 	clear(r.cache)
 	clear(r.sites)
 	clear(r.faults)
-	for id := range r.samples {
-		if _, ok := p.nodes[id]; !ok {
-			delete(r.samples, id)
-		}
-	}
 	if _, ok := p.nodes[r.pinned.id]; !ok {
 		r.pinned = memory{}
 	}
-	// Rebuild from actual evidence. Editing a label must not erase a quarantine.
+	// Replay each group's raw per-round thresholds, never the rolling score.
 	for id, h := range r.samples {
 		for _, idx := range p.byNode[id] {
 			g := p.groups[idx]
@@ -333,39 +382,79 @@ func (r *router) recheck(id string, ms int) {
 		r.streaks[k] = st
 	}
 }
+
+// Track typical latency and median absolute deviation (MAD) over the five
+// most recent successes. Failures have independent counts and streaks; they
+// are not zero-latency successes. The small scratch buffer stays on the stack.
+func (h *health) summarize() {
+	var recent [5]int
+	h.Samples, h.Success = len(h.History), 0
+	for i := len(h.History) - 1; i >= 0; i-- {
+		if ms := h.History[i]; ms > 0 {
+			if h.Success < len(recent) {
+				recent[h.Success] = ms
+			}
+			h.Success++
+		}
+	}
+	h.Median, h.Jitter = 0, 0
+	if h.Success == 0 {
+		h.MS = 0
+		return
+	}
+	h.MS = recent[0]
+	values := recent[:min(h.Success, len(recent))]
+	h.Median = middleLatency(values)
+	if len(values) >= 3 {
+		for i, ms := range values {
+			values[i] = max(ms-h.Median, h.Median-ms)
+		}
+		h.Jitter = middleLatency(values)
+	}
+}
+
+func middleLatency(values []int) int {
+	slices.Sort(values)
+	lo, hi := values[(len(values)-1)/2], values[len(values)/2]
+	return lo + (hi-lo)/2
+}
+
 func (r *router) sample(id string, ms int, at int64) {
+	r.sampleResult(id, ms, at, "")
+}
+
+func (r *router) sampleResult(id string, ms int, at int64, reason string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if _, ok := r.plan.nodes[id]; !ok {
 		return
 	}
 	h := r.samples[id]
+	if at < h.At || at <= 0 {
+		return
+	}
+	if h.At != 0 && at-h.At > r.plan.freshness() {
+		h = health{Avoid: h.Avoid}
+		for _, idx := range r.plan.byNode[id] {
+			delete(r.streaks, routeKey{r.plan.groups[idx].ID, id})
+		}
+	}
 	r.updates++
 	h.At = at
 	if ms <= 0 {
+		ms = 0
 		h.Fails++
+		h.Reason = reason
 	} else {
-		if h.MS > 0 {
-			d := ms - h.MS
-			if d < 0 {
-				d = -d
-			}
-			h.Jitter = (h.Jitter + d) / 2
-		}
-		h.MS = ms
 		h.Fails = 0
+		h.Reason = ""
 	}
-	h.History = append(slices.Clone(h.History), ms)
-	if len(h.History) > 12 {
-		h.History = h.History[len(h.History)-12:]
-	}
-	h.Samples = len(h.History)
-	h.Success = 0
-	for _, v := range h.History {
-		if v > 0 {
-			h.Success++
-		}
-	}
+	// API snapshots can outlive the lock. Publish a new immutable window.
+	previous := h.History[max(0, len(h.History)-11):]
+	h.History = make([]int, len(previous)+1)
+	copy(h.History, previous)
+	h.History[len(previous)] = ms
+	h.summarize()
 	r.samples[id] = h
 	r.recheck(id, ms)
 	clear(r.cache)
@@ -376,22 +465,31 @@ func (r *router) ranks(g Group, udp bool, now int64) []rank {
 		return c.rows
 	}
 	rows := make([]rank, 0, len(r.plan.members[g.ID]))
+	until := now + 2
+	ttl := r.plan.freshness()
 	for i, id := range r.plan.members[g.ID] {
 		n := r.plan.nodes[id]
 		h := r.samples[id]
-		if udp && !n.UDP || h.Avoid > now {
+		if udp && !n.UDP {
 			continue
 		}
-		fresh := h.At > 0 && now-h.At <= int64(max(180, r.plan.p.Interval*6))
-		if r.streaks[routeKey{g.ID, id}].blocked {
+		if h.Avoid > now {
+			until = min(until, h.Avoid)
 			continue
 		}
-		cost := h.MS + h.Jitter + 600*(h.Samples-h.Success)/max(1, h.Samples)
+		fresh := h.At > 0 && now-h.At <= ttl
+		if fresh {
+			until = min(until, h.At+ttl+1)
+			if r.streaks[routeKey{g.ID, id}].blocked {
+				continue
+			}
+		}
+		cost := h.Median + h.Jitter + 600*(h.Samples-h.Success)/max(1, h.Samples)
 		switch g.Style {
 		case "order":
 			cost = i
 		case "speed":
-			cost = h.MS
+			cost = h.Median
 		case "stable":
 			cost += h.Jitter*3 + 1500*(h.Samples-h.Success)/max(1, h.Samples)
 		case "cost":
@@ -405,7 +503,11 @@ func (r *router) ranks(g Group, udp bool, now int64) []rank {
 				cost += 1500
 			}
 		}
-		if h.Fails > 0 || h.MS > g.Limit {
+		// Keep the ranking weights separate from the health bands used by
+		// sticky routing and API good counts. A lone high reading does not
+		// override an otherwise good median before the raw streak blocks it.
+		cost = min(cost, 9999)
+		if h.Fails > 0 || (h.MS > g.Limit && h.Median > g.Limit) {
 			cost += 10000
 		}
 		if !fresh {
@@ -414,7 +516,7 @@ func (r *router) ranks(g Group, udp bool, now int64) []rank {
 		rows = append(rows, rank{id, cost, fresh})
 	}
 	slices.SortStableFunc(rows, func(a, b rank) int { return a.cost - b.cost })
-	r.cache[k] = rankCache{rows, now + 2}
+	r.cache[k] = rankCache{rows, until}
 	return rows
 }
 func domain(address string) string {

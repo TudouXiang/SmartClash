@@ -2,6 +2,7 @@ package smartclash
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"net"
@@ -447,5 +448,54 @@ func TestSmartAPIBrokenStore(t *testing.T) {
 	apiRequest(t, s, "POST", "", command{Op: "settings", Revision: st.Revision, Preferences: st.Preferences}, 409, nil)
 	if data, err := os.ReadFile(path); err != nil || !bytes.Equal(data, bad) {
 		t.Fatal("damaged store overwritten")
+	}
+}
+
+func TestSmartAPIProbeLabels(t *testing.T) {
+	for code, want := range map[string]string{
+		"timeout": "请求超时", "connect": "连接失败", "tls": "TLS 失败", "dns": "DNS 失败",
+		"core": "内核异常", "http_403": "HTTP 403", "http_503": "HTTP 503",
+		"http_200": "HTTP 200", "http_invalid": "测速失败", "unknown": "测速失败",
+	} {
+		if got := failureLabel(code); got != want {
+			t.Errorf("failureLabel(%q) = %q, want %q", code, got, want)
+		}
+	}
+}
+
+func TestSmartAPIProbeTargetChange(t *testing.T) {
+	s := apiOpen(t, apiTempDir(t))
+	st := apiImport(t, s, apiRead(t, s), "test")
+	id := st.Sources[0].Nodes[0].ID
+	old, gen := s.live.Load(), s.generation.Load()
+	s.recordProbe(old, gen, id, 81*time.Millisecond, nil)
+	s.recordProbe(old, gen, id, 0, context.DeadlineExceeded)
+	sample := func(query string) sampleView {
+		t.Helper()
+		var v struct{ Samples map[string]sampleView }
+		apiRequest(t, s, "GET", query, nil, 200, &v)
+		return v.Samples[id]
+	}
+	if h := sample("?live=1"); h.Failure != "请求超时" || h.Reason != "timeout" || h.Median != 81 {
+		t.Fatalf("missing failed probe details: %+v", h)
+	}
+	p := st.Preferences
+	p.Target = "github"
+	next := apiEdit(t, s, st, command{Op: "settings", Preferences: p})
+	s.recordProbe(old, gen, id, 211*time.Millisecond, nil)
+	if h := sample(""); h.Samples != 0 {
+		t.Fatal("late sample contaminated a different target")
+	}
+	s.recordProbe(s.live.Load(), s.generation.Load(), id, 43*time.Millisecond, nil)
+	if h := sample("?live=1"); h.Median != 43 || h.Samples != 1 || h.Failure != "" {
+		t.Fatalf("wrong second target samples: %+v", h)
+	}
+	apiEdit(t, s, next, command{Op: "settings", Preferences: st.Preferences})
+	if h := sample(""); h.Median != 81 || h.Samples != 2 || h.Reason != "timeout" {
+		t.Fatalf("first target history lost: %+v", h)
+	}
+	s.recordProbe(s.live.Load(), s.generation.Load(), id, 80*time.Millisecond, nil)
+	if h := sample("?live=1"); h.Failure != "" || h.Reason != "" || h.Fails != 0 {
+		t.Fatal("success did not clear previous failure")
 	}
 }

@@ -52,6 +52,24 @@ const smartClashDesk = (() => {
     order: '固定顺序',
     cost: '节省流量',
   }
+  const targets = { cloudflare: 'Cloudflare', github: 'GitHub', microsoft: 'Microsoft', google: 'Google' }
+  const probeInfo = (h) => {
+    const parts = [targets[data.preferences.target] || '测速目标']
+    if (!h?.at) return parts[0] + ' · 尚未测速'
+    if (h.fails) {
+      parts.push(h.failure || '测速失败')
+      if (/^http_\d{3}$/.test(h.reason)) {
+        if (h.reason === 'http_401') parts.push('目标要求身份验证')
+        else if (h.reason === 'http_403') parts.push('目标拒绝访问')
+        else if (h.reason.startsWith('http_5')) parts.push('目标服务异常')
+        else if (h.reason.startsWith('http_3')) parts.push('目标发生跳转')
+        else parts.push('响应状态不符合预期')
+      }
+    } else parts.push('最近 ' + h.ms + ' ms')
+    if (h.median) parts.push('中位数 ' + h.median + ' ms')
+    parts.push('成功 ' + h.success + '/' + h.samples, when(h.at))
+    return parts.join(' · ')
+  }
   const modes = { auto: '直连优先', proxy: '公网仅代理', direct: '仅直连' }
   const tabs = {
     groups: ['节点组', 'route'],
@@ -414,7 +432,7 @@ const smartClashDesk = (() => {
     const g = active()
     q('.sc-table').innerHTML =
       `<div class="sc-wide"><div><h3>${esc(g.name)}</h3><small>${styles[g.style]} · ${g.auto ? '自动收录' : '手动选择'} · <span id="sc-count"></span></small></div><div class="sc-flex">${btn('edit', '编辑', 'edit')}${btn('measure', data.testing ? '停止 · ' + data.progress + '/' + data.total : '组内测速', 'bolt', 'sc-tint')}</div></div>
- <div class="sc-find"><label>${icon('search')}<input type="search" id="sc-search" placeholder="搜索节点、机场或协议" value="${esc(search)}"></label>${select('sort', { original: '原始顺序', delay: '延迟优先', name: '名称排序' }, sort)}</div>
+ <div class="sc-find"><label>${icon('search')}<input type="search" id="sc-search" placeholder="搜索节点、机场或协议" value="${esc(search)}"></label>${select('sort', { original: '原始顺序', delay: '中位延迟', name: '名称排序' }, sort)}</div>
  <div class="sc-nodes"></div>`
     paintNodes()
   }
@@ -434,13 +452,15 @@ const smartClashDesk = (() => {
               .toLowerCase()
               .includes(match)),
       )
+    const at = Math.floor(now())
+    const stale = (h) => at - h.at > Math.max(180, data.preferences.interval * 6)
     const delay = (id) => {
       let h = data.samples[id]
-      return h && !h.fails && h.ms ? h.ms : Infinity
+      return h?.ms && !h.fails && !stale(h) ? h.median || h.ms : Infinity
     }
     if (sort === 'delay') list.sort((a, b) => delay(a.id) - delay(b.id))
     if (sort === 'name') list.sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'))
-    q('#sc-count').textContent = (data.good[g.id] || 0) + ' 个测速达标'
+    q('#sc-count').textContent = (targets[data.preferences.target] || '测速') + ' · ' + (data.good[g.id] || 0) + ' 个达标'
     table.innerHTML =
       list
         .slice(0, limit)
@@ -451,7 +471,7 @@ const smartClashDesk = (() => {
               n.id === data.chosen.node &&
               data.chosen.group === g.id &&
               data.preferences.mode !== 'direct'
-          const expired = h && now() - h.at > Math.max(180, data.preferences.interval * 6)
+          const expired = h && stale(h)
           const state = hold
             ? '已暂避'
             : !h?.at
@@ -459,12 +479,12 @@ const smartClashDesk = (() => {
               : expired
                 ? '待复测'
                 : h.fails
-                  ? '超时'
+                  ? h.failure || '测速失败'
                   : h.ms + ' ms'
           return `<div class="sc-node ${picked ? 'preferred' : ''}">
  <button type="button" data-sc="node" ${attr(n.id)}><span>${esc(n.name)}${n.id === data.pinned ? icon('bolt', 13) : ''}</span><small>${esc(sourceName(n.source))} · ${esc(n.city || n.region || '待分类')} · ${esc(n.type)}${n.udp ? ' · UDP' : ''}${n.rate ? ' · ' + n.rate + '×' : ''}</small></button>
  <span class="sc-bars">${(h?.history || []).map((t) => `<i style="height:${t ? Math.min(20, 4 + t / 22) : 4}px;background:${!t || t > g.limit ? 'var(--sc-warn)' : 'var(--sc-mint)'}"></i>`).join('')}</span>
- <button type="button" class="sc-lat ${state.endsWith('ms') ? (h.ms <= g.limit ? 'good' : 'slow') : ''}" data-sc="single" title="单独测速" ${attr(n.id)}>${state}</button>${ib('node', '节点操作', 'dots', attr(n.id))}</div>`
+ <button type="button" class="sc-lat ${state.endsWith('ms') ? (h.ms <= g.limit ? 'good' : 'slow') : h?.fails && !hold && !expired ? 'slow' : ''}" data-sc="single" title="${esc(probeInfo(h))} · 单独测速" aria-label="${esc(n.name + ' · ' + state + ' · 单独测速')}" ${attr(n.id)}>${esc(state)}</button>${ib('node', '节点操作', 'dots', attr(n.id))}</div>`
         })
         .join('') || no(match ? '没有匹配的节点' : '没有可用节点，检查订阅和组内筛选条件')
     if (list.length > limit)
@@ -738,7 +758,7 @@ const smartClashDesk = (() => {
  ${row('失败记忆', '分钟，到期后重新尝试直连', number('ttl', p.ttl, 1, 120))}
  ${toggle('sticky', '记住站点最近成功的节点 · 10 分钟', p.sticky)}
  <div class="sc-section"><h3>线路检查</h3></div>
- ${row('探测地址', '按同一目标比较延迟', select('target', { cloudflare: 'Cloudflare', github: 'GitHub', microsoft: 'Microsoft', google: 'Google' }, p.target))}
+ ${row('探测地址', '各目标分开记录，切回可查看近期结果', select('target', targets, p.target))}
  ${row('自动检查间隔', '秒，仅在运行中分批检查', number('interval', p.interval, 15, 3600))}
  ${row('连续确认次数', '超限或恢复需要连续达到的次数', number('rounds', p.rounds, 1, 5))}
  ${toggle('refresh', '运行时每 6 小时自动更新远程订阅', p.refresh)}
@@ -843,6 +863,7 @@ const smartClashDesk = (() => {
     dialog(
       n.name,
       `<small>${esc(sourceName(n.source))} · ${esc(n.type)} · ${n.udp ? '支持 UDP' : 'TCP'}</small>
+ <p class="sc-probe-info">${esc(probeInfo(data.samples[id]))}</p>
  <p>临时优先只在本组生效，仍受健康检查和组优先级限制。暂避会在所有组里跳过此节点。</p>
  ${field('操作', select('operation', { pin: pinned ? '取消优先' : '组内临时优先', avoid: avoided ? '取消暂避' : '临时避开此节点', exclude: '从当前组排除' }, 'pin'))}
  ${field('时长', select('minutes', { 30: '30 分钟', 120: '2 小时', 1440: '24 小时' }, '30'))}`,

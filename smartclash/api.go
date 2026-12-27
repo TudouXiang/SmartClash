@@ -7,9 +7,9 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"slices"
 	"smartclash.app/smartclash/gateway"
 	"smartclash.app/smartclash/runner"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -27,6 +27,34 @@ type command struct {
 	Preferences Preferences `json:"preferences"`
 	Groups      []Group     `json:"groups"`
 	Rules       []Rule      `json:"rules"`
+}
+
+// Send one short display label to every client. Raw transport errors may
+// include private hostnames or proxy parameters, so only use stable codes.
+type sampleView struct {
+	health
+	Failure string `json:"failure,omitempty"`
+}
+
+func failureLabel(reason string) string {
+	switch reason {
+	case "timeout":
+		return "请求超时"
+	case "dns":
+		return "DNS 失败"
+	case "tls":
+		return "TLS 失败"
+	case "connect":
+		return "连接失败"
+	case "core":
+		return "内核异常"
+	}
+	if code, ok := strings.CutPrefix(reason, "http_"); ok && len(code) == 3 {
+		if n, err := strconv.Atoi(code); err == nil && n >= 100 && n <= 599 {
+			return "HTTP " + code
+		}
+	}
+	return "测速失败"
 }
 
 func (s *Service) view(light bool) any { return s.snapshot(light, "") }
@@ -55,8 +83,12 @@ func (s *Service) snapshot(light bool, since string) any {
 	out["proxied"] = r.proxied
 	out["failed"] = r.failed
 	out["events"] = slices.Clone(r.events)
-	samples := make(map[string]health, len(r.samples))
-	for k, v := range r.samples {
+	samples := make(map[string]sampleView, len(r.samples))
+	for k, h := range r.samples {
+		v := sampleView{health: h}
+		if h.Fails > 0 {
+			v.Failure = failureLabel(h.Reason)
+		}
 		samples[k] = v
 	}
 	out["samples"] = samples

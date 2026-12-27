@@ -2,9 +2,9 @@ package smartclash
 
 import (
 	"fmt"
+	"slices"
 	"smartclash.app/smartclash/feed"
 	"smartclash.app/smartclash/gateway"
-	"slices"
 	"testing"
 	"time"
 )
@@ -182,5 +182,199 @@ func TestMetadataRefresh(t *testing.T) {
 	n := s.live.Load()
 	if n.rt != v.rt || n.rt.plan.sources[f.ID].Used != 99 || v.c.Sources[0].Updated != 0 || s.generation.Load() != gen || n.c.Revision == v.c.Revision || n.rollback {
 		t.Fatal("metadata swap")
+	}
+}
+
+func TestProbeTargetIsolation(t *testing.T) {
+	c := setupPolicy(3)
+	r := newRouter(compile(c))
+	now := time.Now().Unix()
+	switchTo := func(target string) {
+		c.Preferences.Target = target
+		r.reset(compile(c))
+	}
+	for i := range 15 {
+		r.sample("0", 20+i, now)
+	}
+	r.sampleResult("2", 0, now, "timeout")
+	r.sampleResult("2", 0, now, "http_403")
+	if old := r.samples["0"]; len(old.History) != 12 || old.History[0] != 23 || old.Median != 32 {
+		t.Fatalf("history: %+v", old)
+	}
+	switchTo("github")
+	if len(r.samples) != 0 || len(r.streaks) != 0 {
+		t.Fatalf("cross-target leak: %+v", r.samples)
+	}
+	r.sample("0", 115, now)
+	r.sample("2", 40, now)
+	if d, _ := r.chooseLocked("tcp", "", now); d.Node != "2" {
+		t.Fatalf("github selection: %+v", d)
+	}
+	switchTo("cloudflare")
+	if h := r.samples["0"]; len(h.History) != 12 || h.Median != 32 || h.MS != 34 {
+		t.Fatal(h)
+	}
+	if h := r.samples["2"]; h.Reason != "http_403" || h.Fails != 2 || h.Samples != 2 {
+		t.Fatal(h)
+	}
+	if _, ids := r.chooseLocked("tcp", "", now); slices.Contains(ids, "2") {
+		t.Fatalf("failed streak lost after target switch: %v", ids)
+	}
+	r.sample("2", 40, now)
+	if h := r.samples["2"]; h.Reason != "" || h.Fails != 0 || h.Success != 1 {
+		t.Fatal(h)
+	}
+	if _, ids := r.chooseLocked("tcp", "", now); slices.Contains(ids, "2") {
+		t.Fatalf("early recovery: %v", ids)
+	}
+	r.sample("2", 41, now)
+	if _, ids := r.chooseLocked("tcp", "", now); !slices.Contains(ids, "2") {
+		t.Fatalf("no recovery: %v", ids)
+	}
+	switchTo("github")
+	if h := r.samples["0"]; h.MS != 115 || h.Median != 115 || h.Samples != 1 {
+		t.Fatalf("other target changed: %+v", h)
+	}
+}
+
+func TestProbeManualAvoidAndNodeRemoval(t *testing.T) {
+	c := setupPolicy(3)
+	r := newRouter(compile(c))
+	now := time.Now().Unix()
+	setTarget := func(target string) { c.Preferences.Target = target; r.reset(compile(c)) }
+	avoid := func(until int64) { h := r.samples["0"]; h.Avoid = until; r.samples["0"] = h; clear(r.cache) }
+	r.sample("0", 80, now)
+	r.sample("2", 60, now)
+	avoid(now + 600)
+	setTarget("github")
+	if h := r.samples["0"]; h.Avoid != now+600 || h.At != 0 || h.Samples != 0 {
+		t.Fatal(h)
+	}
+	r.sample("0", 30, now)
+	if _, ids := r.chooseLocked("tcp", "", now); slices.Contains(ids, "0") {
+		t.Fatal("avoid lost during target change")
+	}
+	setTarget("google")
+	avoid(now)
+	setTarget("cloudflare")
+	if h := r.samples["0"]; h.MS != 80 || h.Avoid > now {
+		t.Fatalf("old avoid resurrected: %+v", h)
+	}
+	setTarget("github")
+	if _, ids := r.chooseLocked("tcp", "", now); !slices.Contains(ids, "0") {
+		t.Fatal("manual resume was lost")
+	}
+	avoid(now + 60)
+	r.pinned = memory{"0", now + 60}
+	c.Sources[0].Nodes = c.Sources[0].Nodes[1:]
+	setTarget("microsoft")
+	if r.pinned.id != "" {
+		t.Fatal("removed pin")
+	}
+	for target, stats := range r.byTarget {
+		if _, ok := stats["0"]; ok {
+			t.Fatalf("removed node retained in %s", target)
+		}
+	}
+	c.Sources = setupPolicy(3).Sources
+	setTarget("cloudflare")
+	if _, ok := r.samples["0"]; ok {
+		t.Fatal("restoring removed node resurrected history")
+	}
+	if r.samples["2"].MS != 60 {
+		t.Fatal("unrelated node was pruned")
+	}
+}
+
+func TestProbeExpirationAndSnapshot(t *testing.T) {
+	c := setupPolicy(3)
+	r := newRouter(compile(c))
+	now := time.Now().Unix()
+	old := now - r.plan.freshness()
+	r.sample("0", 0, old)
+	r.sample("0", 0, old)
+	if _, ids := r.chooseLocked("tcp", "", now); slices.Contains(ids, "0") {
+		t.Fatal("fresh block lost")
+	}
+	if _, ids := r.chooseLocked("tcp", "", now+1); !slices.Contains(ids, "0") {
+		t.Fatal("expired block persisted in cache")
+	}
+	r.sample("0", 31, now+1)
+	if h := r.samples["0"]; h.Median != 31 || h.Fails != 0 || h.Samples != 1 {
+		t.Fatalf("stale failures counted: %+v", h)
+	}
+	if r.streaks[routeKey{"jp", "0"}].blocked {
+		t.Fatal("expired streak persisted")
+	}
+	r.sample("2", 500, old-1)
+	c.Preferences.Target = "google"
+	r.reset(compile(c))
+	c.Preferences.Target = "cloudflare"
+	r.reset(compile(c))
+	if _, ok := r.samples["2"]; ok {
+		t.Fatal("expired target history revived")
+	}
+	view := r.samples["0"]
+	r.sample("0", 5000, old)
+	if r.samples["0"].Samples != 1 {
+		t.Fatal("out-of-order result overwrote newer data")
+	}
+	for i := range 20 {
+		r.sample("0", 50+i, now+1)
+	}
+	if !slices.Equal(view.History, []int{31}) {
+		t.Fatalf("previous snapshot was mutated: %+v", view)
+	}
+}
+
+func TestRobustRankingAndRawThresholds(t *testing.T) {
+	for _, style := range []string{"speed", "balance", "stable", "cost"} {
+		t.Run(style, func(t *testing.T) {
+			c := setupPolicy(3)
+			c.Groups[0].Style = style
+			r := newRouter(compile(c))
+			now := time.Now().Unix()
+			for _, ms := range []int{22, 23, 24, 21, 4900} {
+				r.sample("0", ms, now)
+				r.sample("2", 80, now)
+			}
+			if h := r.samples["0"]; h.Median != 23 || h.MS != 4900 || h.Jitter != 1 {
+				t.Fatalf("not robust to isolated spike: %+v", h)
+			}
+			if d, _ := r.chooseLocked("tcp", "", now); d.Node != "0" {
+				t.Fatalf("single spike dominated %s: %+v", style, d)
+			}
+			r.sample("0", 900, now)
+			if d, ids := r.chooseLocked("tcp", "", now); d.Node != "2" || slices.Contains(ids, "0") {
+				t.Fatalf("raw limit ignored: %+v %v", d, ids)
+			}
+			r.sample("0", 30, now)
+			if _, ids := r.chooseLocked("tcp", "", now); slices.Contains(ids, "0") {
+				t.Fatal("unblocked after only one round")
+			}
+			r.sample("0", 31, now)
+			if d, _ := r.chooseLocked("tcp", "", now); d.Node != "0" {
+				t.Fatalf("recovery failed: %+v", d)
+			}
+		})
+	}
+}
+
+func TestProbeWindowExcludesFailures(t *testing.T) {
+	r := newRouter(compile(setupPolicy(1)))
+	now := time.Now().Unix()
+	for _, ms := range []int{200, 150, 23, 25, 26, 0, 21, 30, 0} {
+		r.sampleResult("0", ms, now, "dns")
+	}
+	h := r.samples["0"]
+	if h.Success != 7 || h.Samples != 9 || h.Median != 25 || h.Jitter != 2 || h.Fails != 1 || h.Reason != "dns" || h.MS != 30 {
+		t.Fatal(h)
+	}
+	for range 12 {
+		r.sampleResult("0", 0, now, "timeout")
+	}
+	h = r.samples["0"]
+	if h.Success != 0 || h.Samples != 12 || h.Median != 0 || h.MS != 0 || h.Jitter != 0 || h.Reason != "timeout" {
+		t.Fatal(h)
 	}
 }

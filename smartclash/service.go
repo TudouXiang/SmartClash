@@ -6,11 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
-	"smartclash.app/smartclash/gateway"
-	"smartclash.app/smartclash/runner"
 	"os"
 	"path/filepath"
 	"slices"
+	"smartclash.app/smartclash/gateway"
+	"smartclash.app/smartclash/runner"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -351,7 +351,7 @@ func (s *Service) test(v *runtime, ids []string, manual bool) error {
 			var e error
 			core, e = runner.Start(s.ctx, s.dir, temp)
 			if e != nil {
-				v.rt.log(e.Error(), false)
+				v.rt.log("无法启动测速内核，请检查 Mihomo", false)
 				return
 			}
 			defer core.Close()
@@ -367,14 +367,7 @@ func (s *Service) test(v *runtime, ids []string, manual bool) error {
 					ctx, cancel := context.WithTimeout(s.ctx, 5500*time.Millisecond)
 					d, err := core.Delay(ctx, id, tests[v.c.Preferences.Target])
 					cancel()
-					ms := max(1, int(d.Milliseconds()))
-					if err != nil {
-						ms = 0
-					}
-					if s.generation.Load() == gen {
-						v.rt.sample(id, ms, time.Now().Unix())
-						s.progress.Add(1)
-					}
+					s.recordProbe(v, gen, id, d, err)
 				}
 			})
 		}
@@ -388,4 +381,21 @@ func (s *Service) test(v *runtime, ids []string, manual bool) error {
 		}
 	})
 	return nil
+}
+
+// Changing targets and publishing results use the same lock order as snapshot.
+// A probe from a retired generation must not land in the new target's history.
+func (s *Service) recordProbe(v *runtime, gen uint64, id string, d time.Duration, err error) {
+	ms := max(1, int(d.Milliseconds()))
+	if err != nil {
+		ms = 0
+	}
+	reason := runner.FailureReason(err)
+	s.capture.RLock()
+	defer s.capture.RUnlock()
+	if s.generation.Load() != gen || s.ctx.Err() != nil {
+		return
+	}
+	v.rt.sampleResult(id, ms, time.Now().Unix(), reason)
+	s.progress.Add(1)
 }

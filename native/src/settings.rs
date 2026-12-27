@@ -127,7 +127,7 @@ impl Desk {
             row(
                 ui,
                 "测速目标",
-                "在相同目标下比较各节点的延迟",
+                "各目标分开记录，切回可查看近期结果",
                 |ui| choice(ui, "target", &mut p["target"], &TARGETS),
             );
             row(

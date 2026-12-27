@@ -26,18 +26,28 @@
 - 订阅和节点凭据在用户数据目录中以本地 JSON 保存。限制访问权限，勿上传或分享。手动改动可恢复上一份配置，移除订阅会清理旧备份。诊断只记录最近的连接情况，清空时也会清除站点记忆和回退缓存。
 - 代理与测速需本机有兼容的 Mihomo。可将可执行文件命名为 `mihomo` 或 `mihomo.exe` 放在服务程序旁，或设 `SMARTCLASH_MIHOMO` 为绝对路径再重启。会启动独立进程，使用回环地址随机端口和独立鉴权，不修改正在运行的 Mihomo 或 Clash Verge 配置。
 
+## 如何看测速结果
+
+测速通过所选节点发出一次 HEAD 请求，包含首次建连和 HTTPS 握手，最长等待 5 秒。设置中的直连超时只影响业务连接的回退。Cloudflare 和 Google 必须返回 204。Microsoft 和 GitHub API 必须返回 200 且不能返回 HTML 登录页。不会跟随跳转。检测范围限于所选地址，业务账号权限、带宽和其他网站需单独验证。
+
+列表显示最近一次结果。点节点名称可以查看测速目标、最近成功的延迟中位数与成功次数。返回异常状态时显示 HTTP 状态码。超时、DNS、TLS、连接和内核错误分开显示。若代理仅返回断连，无法从中确定远端 DNS 状态，此时显示连接失败。
+
+每个目标为每个节点在内存中分别保留最近 12 次结果，切换目标后仅使用对应的记录。样本超过 6 个检查间隔且超过 180 秒即失效，服务重启时清空。手动暂避在各目标间共用。均衡策略使用最近最多 5 次成功延迟的中位数、绝对偏差中位数和近期失败率排序，避免孤立的高延迟主导选择。组内连续超限和恢复仍按每轮实际结果判断。
+
 ## 从源码构建
 
 使用 Go 1.26.1 或更高版本、Rust stable MSVC、Visual Studio C++ Build Tools 与 Windows SDK，在 Windows x64 上运行 `.\build.ps1 -Test -Zip`。脚本优先使用项目内的 `.toolchain`，其他电脑可以直接使用 PATH 上的 Rust。加 `-Core` 启用 Mihomo 隔离出口测试，加 `-Offline` 只使用已缓存的依赖。打包测试需要 Python 3.10 或以上和 Windows 图形桌面。可通过 `-OutputPath` 指定新目录。只构建 Web 版可运行 `go build -trimpath -o dist/SmartClash-Web.exe .`。
 
 `smartclash/` 实现分组、网关、订阅、内核控制及主进程接管。`native/` 是 Rust 客户端，`web/` 是浏览器界面，`tests/packaged.py` 检查可分发程序、唤醒和关闭行为。独立版自行构建和运行，无需 Orbit 源码或进程。
 
+使用 Python、Playwright 和 Chrome 可运行 `python -B tests/latency_ui.py`，离线验证测速状态、异常详情、延迟排序与窄屏布局。
 
-## Linux ? macOS ??
+## Linux Web 后台
 
-???????? Windows???????? Web ????????????????
+在 Linux 上安装 Go 1.26.1 及以上版本后，可直接构建并运行 Web 服务。
 
     go build -mod=readonly -trimpath -o SmartClash-Web .
     go test -mod=readonly -count=1 ./...
+    ./SmartClash-Web
 
-Web ?????????? API??????? Windows ??????DWM ????????
+在同一台机器上访问 [SmartClash](http://127.0.0.1:17930/)。原生桌面端及托盘功能目前支持 Windows。

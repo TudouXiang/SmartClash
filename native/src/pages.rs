@@ -341,8 +341,13 @@ impl Desk {
                     let ms = num(&h["ms"]);
                     let state = if avoid {
                         "暂避中".into()
+                    } else if num(&h["at"]) > 0
+                        && now - num(&h["at"])
+                            > (num(&self.d["preferences"]["interval"]) * 6).max(180)
+                    {
+                        "待复测".into()
                     } else if num(&h["fails"]) > 0 {
-                        "超时".into()
+                        h["failure"].as_str().unwrap_or("测速失败").to_owned()
                     } else if ms < 1 {
                         "待测".into()
                     } else {
@@ -386,7 +391,20 @@ impl Desk {
                                         json!({"op":"pin","id":id,"minutes":if pin{0}else{30}}),
                                     );
                                 }
-                                if ui.link(&state).on_hover_text("单独测速").clicked() {
+                                if ui
+                                    .link(&state)
+                                    .on_hover_ui(|ui| {
+                                        if let Some(ms) = h["median"].as_i64() {
+                                            ui.label(format!(
+                                                "中位数 {ms} ms · 成功 {}/{}",
+                                                num(&h["success"]),
+                                                num(&h["samples"])
+                                            ));
+                                        }
+                                        ui.label("单独测速");
+                                    })
+                                    .clicked()
+                                {
                                     job = Some(json!({"op":"test","id":id}))
                                 }
                             });
