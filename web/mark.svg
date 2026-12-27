@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="SmartClash">
+  <defs>
+    <linearGradient id="base" x1="40" y1="0" x2="166" y2="256" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#3d3172"/>
+      <stop offset="1" stop-color="#0e1027"/>
+    </linearGradient>
+    <linearGradient id="rail" x1="45" y1="62" x2="191" y2="190" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#d0c1ff"/>
+      <stop offset="1" stop-color="#7c5bff"/>
+    </linearGradient>
+    <linearGradient id="orbit" x1="26" y1="200" x2="222" y2="60" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#42d7ce"/>
+      <stop offset="1" stop-color="#b5ffee"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="248" height="248" rx="54" fill="url(#base)" stroke="#a58eff" stroke-opacity=".43" stroke-width="3"/>
+  <g fill="none" stroke-linecap="round">
+    <path d="M197 81C169 27 76 44 73 92C70 142 188 108 184 162C181 215 86 227 57 174" stroke="url(#rail)" stroke-width="28"/>
+    <path d="M68 120C5 175 6 216 121 151C166 127 187 105 207 81" stroke="url(#orbit)" stroke-width="13"/>
+  </g>
+  <circle cx="207" cy="81" r="16" fill="white"/>
+</svg>

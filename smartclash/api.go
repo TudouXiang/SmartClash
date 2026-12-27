@@ -1,0 +1,297 @@
+package smartclash
+
+import (
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"smartclash.app/smartclash/gateway"
+	"smartclash.app/smartclash/runner"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+)
+
+type command struct {
+	Op          string      `json:"op"`
+	Revision    string      `json:"revision"`
+	ID          string      `json:"id"`
+	Data        string      `json:"data"`
+	Name        string      `json:"name"`
+	Ticket      string      `json:"ticket"`
+	Enable      bool        `json:"enable"`
+	Minutes     int         `json:"minutes"`
+	Preferences Preferences `json:"preferences"`
+	Groups      []Group     `json:"groups"`
+	Rules       []Rule      `json:"rules"`
+}
+
+func (s *Service) view(light bool) any { return s.snapshot(light, "") }
+
+func (s *Service) snapshot(light bool, since string) any {
+	s.capture.RLock()
+	defer s.capture.RUnlock()
+	v := s.live.Load()
+	r := v.rt
+	out := map[string]any{"revision": v.c.Revision, "enabled": v.c.Enabled, "running": v.gw != nil && (v.core == nil || v.core.Alive()), "warning": v.warning, "testing": s.testing.Load(), "progress": s.progress.Load(), "total": s.total.Load(), "rollback": v.rollback}
+	r.mu.Lock()
+	now := time.Now().Unix()
+	stamp := v.c.Revision + "." + strconv.FormatUint(r.updates, 36) + "." + strconv.Itoa(int(out["progress"].(int32))) + "." + strconv.FormatBool(out["testing"].(bool)) + "." + strconv.FormatBool(out["running"].(bool)) + "." + strconv.FormatInt(now/15, 36)
+	if since != "" && since == stamp {
+		r.mu.Unlock()
+		return map[string]any{"unchanged": true}
+	}
+	out["stamp"] = stamp
+	chosen, _ := r.chooseLocked("tcp", "", now)
+	out["chosen"] = chosen
+	if r.pinned.until > now {
+		out["pinned"] = r.pinned.id
+		out["until"] = r.pinned.until
+	}
+	out["direct"] = r.direct
+	out["proxied"] = r.proxied
+	out["failed"] = r.failed
+	out["events"] = slices.Clone(r.events)
+	samples := make(map[string]health, len(r.samples))
+	for k, v := range r.samples {
+		samples[k] = v
+	}
+	out["samples"] = samples
+	if !light {
+		out["members"] = r.plan.members
+	}
+	good := map[string]int{}
+	for _, g := range r.plan.groups {
+		n := 0
+		for _, row := range r.ranks(g, false, now) {
+			if row.fresh && row.cost < 10000 {
+				n++
+			}
+		}
+		good[g.ID] = n
+	}
+	out["good"] = good
+	r.mu.Unlock()
+	if !light {
+		sources := make([]any, 0, len(v.c.Sources))
+		for _, f := range v.c.Sources {
+			nodes := make([]any, 0, len(f.Nodes))
+			for _, n := range f.Nodes {
+				nodes = append(nodes, map[string]any{"id": n.ID, "name": n.Name, "source": n.Source, "region": n.Region, "city": n.City, "type": n.Type, "udp": n.UDP, "rate": n.Rate})
+			}
+			sources = append(sources, map[string]any{"id": f.ID, "name": f.Name, "remote": f.URL != "", "updated": f.Updated, "disabled": f.Disabled, "quota": f.Quota, "nodes": nodes})
+		}
+		out["core"] = runner.Binary() != ""
+		out["sources"] = sources
+		out["groups"] = v.c.Groups
+		out["rules"] = v.c.Rules
+		out["preferences"] = v.c.Preferences
+	}
+	return out
+}
+func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	light := r.URL.Query().Get("live") == "1"
+	if r.Method == http.MethodGet {
+		if host := r.URL.Query().Get("host"); host != "" {
+			host = strings.ToLower(strings.TrimSpace(host))
+			if !validHost(host) {
+				http.Error(w, "请输入域名或 IP，无需网址前缀", 400)
+				return
+			}
+			v := s.live.Load()
+			network := "tcp"
+			if r.URL.Query().Get("udp") == "1" {
+				network = "udp"
+			}
+			port, e := strconv.Atoi(r.URL.Query().Get("port"))
+			if e != nil || port < 1 || port > 65535 {
+				port = 443
+			}
+			addr := net.JoinHostPort(host, strconv.Itoa(port))
+			d, ids := v.rt.choose(network, addr)
+			direct := gateway.Protected(addr) || v.c.Preferences.Mode == "direct"
+			cached := v.gw != nil && v.gw.Cached(network, addr)
+			if direct {
+				ids = nil
+				d = decision{Why: "内网、管理目标或直连模式"}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"choice": d, "ids": ids, "cached": cached, "direct": direct})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(s.snapshot(light, r.URL.Query().Get("since")))
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "请求方法不支持", 405)
+		return
+	}
+	var a command
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 6<<20))
+	dec.DisallowUnknownFields()
+	if dec.Decode(&a) != nil || dec.Decode(&struct{}{}) != io.EOF {
+		http.Error(w, "请求无效或内容过大", 400)
+		return
+	}
+	if !s.tx.TryLock() {
+		http.Error(w, "另一项操作正在执行，请稍后重试", 409)
+		return
+	}
+	defer s.tx.Unlock()
+	v := s.live.Load()
+	if s.ctx.Err() != nil || s.broken {
+		http.Error(w, "当前服务只读", 409)
+		return
+	}
+	if v.c.Revision != a.Revision {
+		http.Error(w, "其他页面已修改配置，请刷新后重试", 409)
+		return
+	}
+	if a.Op == "preview" {
+		data, err := s.stage(r.Context(), v, a)
+		if err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(data)
+		return
+	}
+	if err := s.edit(v, a); err != nil {
+		http.Error(w, err.Error(), 400)
+		return
+	}
+	_ = json.NewEncoder(w).Encode(s.view(false))
+}
+func (s *Service) edit(v *runtime, a command) error {
+	c := v.c
+	r := v.rt
+	msg := "已更新配置"
+	switch a.Op {
+	case "apply":
+		if s.pending == nil || s.pending.key != a.Ticket || time.Now().After(s.pending.until) {
+			return errors.New("预览已过期，请重新导入")
+		}
+		c = merge(c, s.pending.changes)
+		msg = "订阅与节点组已同步"
+	case "cancel":
+		if s.pending != nil && s.pending.key == a.Ticket {
+			s.pending = nil
+		}
+		return nil
+	case "switch":
+		c.Enabled = a.Enable
+		msg = "已关闭本机代理"
+		if c.Enabled {
+			msg = "本机代理已启动"
+		}
+	case "settings":
+		c.Preferences = a.Preferences
+	case "groups":
+		c.Groups = slices.Clone(a.Groups)
+		before := map[string]bool{}
+		for _, g := range v.c.Groups {
+			before[g.ID] = true
+		}
+		for i, g := range c.Groups {
+			if g.ID == "" {
+				c.Groups[i].ID = rand.Text()
+			} else if !before[g.ID] {
+				return errors.New("节点组已变化，请刷新")
+			}
+		}
+		if len(c.Groups) == 0 && c.Enabled && c.Preferences.Mode != "direct" {
+			return errors.New("请先关闭代理再移除最后一个组")
+		}
+		msg = "组成员和优先级已保存"
+	case "rules":
+		c.Rules = a.Rules
+		msg = "业务策略已更新"
+	case "remove", "source", "rename":
+		i := slices.IndexFunc(c.Sources, func(f Source) bool { return f.ID == a.ID })
+		if i < 0 {
+			return errors.New("未找到订阅")
+		}
+		c.Sources = slices.Clone(c.Sources)
+		if a.Op == "remove" {
+			c.Sources = slices.Delete(c.Sources, i, i+1)
+			msg = "订阅和旧备份已移除"
+		} else if a.Op == "rename" {
+			c.Sources[i].Name = strings.TrimSpace(a.Name)
+		} else {
+			c.Sources[i].Disabled = !a.Enable
+		}
+	case "undo":
+		prev, err := load(s.dir + "/previous.json")
+		if err != nil {
+			return errors.New("未找到可恢复的配置")
+		}
+		prev.Enabled = c.Enabled
+		c = prev
+		msg = "已恢复上一份配置"
+	case "pin", "avoid":
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if _, ok := r.plan.nodes[a.ID]; !ok || a.Minutes < 0 || a.Minutes > 1440 {
+			return errors.New("节点不存在或时长无效")
+		}
+		until := time.Now().Unix() + int64(a.Minutes)*60
+		r.updates++
+		if a.Op == "pin" {
+			r.pinned = memory{a.ID, until}
+		} else {
+			h := r.samples[a.ID]
+			h.Avoid = until
+			r.samples[a.ID] = h
+			clear(r.cache)
+		}
+		return nil
+	case "clear":
+		if v.gw != nil {
+			v.gw.Clear()
+		}
+		r.mu.Lock()
+		clear(r.sites)
+		clear(r.faults)
+		r.events = nil
+		r.updates++
+		r.direct = 0
+		r.proxied = 0
+		r.failed = 0
+		r.mu.Unlock()
+		return nil
+	case "test":
+		if runner.Binary() == "" {
+			return errors.New("请安装 Mihomo 或指定 SMARTCLASH_MIHOMO 后重启")
+		}
+		ids := r.plan.members[a.ID]
+		if _, ok := r.plan.nodes[a.ID]; ok {
+			ids = []string{a.ID}
+		}
+		if a.ID == "" {
+			seen := map[string]bool{}
+			for _, g := range r.plan.groups {
+				for _, id := range r.plan.members[g.ID] {
+					if !seen[id] {
+						ids = append(ids, id)
+						seen[id] = true
+					}
+				}
+			}
+		}
+		return s.test(v, ids, true)
+	case "stopTest":
+		s.generation.Add(1)
+		return nil
+	default:
+		return errors.New("未知操作")
+	}
+	err := s.install(c, true, a.Op)
+	if err == nil {
+		r.log(msg, true)
+	}
+	return err
+}

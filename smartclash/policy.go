@@ -1,0 +1,566 @@
+// Package smartclash is shared by the Orbit plugin and the standalone app.
+// Only the operator's local, explicitly started gateway consumes these rules.
+package smartclash
+
+import (
+	"errors"
+	"net"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"smartclash.app/smartclash/feed"
+	"smartclash.app/smartclash/gateway"
+)
+
+type Source struct {
+	ID       string      `json:"id"`
+	Name     string      `json:"name"`
+	URL      string      `json:"url,omitempty"`
+	Updated  int64       `json:"updated"`
+	Disabled bool        `json:"disabled"`
+	Quota    feed.Quota  `json:"quota"`
+	Nodes    []feed.Node `json:"nodes"`
+}
+
+type Group struct {
+	ID      string   `json:"id"`
+	Name    string   `json:"name"`
+	Limit   int      `json:"limit"`
+	Style   string   `json:"style"`
+	Auto    bool     `json:"auto"`
+	Sources []string `json:"sources"`
+	Regions []string `json:"regions"`
+	Include []string `json:"include"`
+	Exclude []string `json:"exclude"`
+}
+type Rule struct {
+	Site   string   `json:"site"`
+	Groups []string `json:"groups"`
+}
+type Preferences struct {
+	Port     int    `json:"port"`
+	Mode     string `json:"mode"`
+	Interval int    `json:"interval"`
+	Target   string `json:"target"`
+	Timeout  int    `json:"timeout"`
+	TTL      int    `json:"ttl"`
+	Refresh  bool   `json:"refresh"`
+	Sticky   bool   `json:"sticky"`
+	Rounds   int    `json:"rounds"`
+}
+type config struct {
+	Revision    string      `json:"revision"`
+	Preferences Preferences `json:"preferences"`
+	Enabled     bool        `json:"enabled"`
+	Sources     []Source    `json:"sources"`
+	Groups      []Group     `json:"groups"`
+	Rules       []Rule      `json:"rules"`
+}
+
+var tests = map[string]string{"github": "https://api.github.com/", "microsoft": "https://www.msftconnecttest.com/connecttest.txt", "cloudflare": "https://cp.cloudflare.com/generate_204", "google": "https://www.gstatic.com/generate_204"}
+
+func initial(port int) config {
+	return config{Revision: "initial", Preferences: Preferences{Mode: "auto", Port: port, Interval: 60, Timeout: 1500, TTL: 5, Target: "cloudflare", Sticky: true, Rounds: 2}, Groups: []Group{}, Rules: []Rule{}, Sources: []Source{}}
+}
+func validName(s string) bool {
+	return len(s) > 0 && utf8.RuneCountInString(s) <= 48 && strings.TrimSpace(s) == s && !strings.ContainsAny(s, "<>") && !strings.Contains(s, "://") && strings.IndexFunc(s, unicode.IsControl) < 0
+}
+func validHost(name string) bool {
+	if len(name) > 253 || name == "" || strings.ToLower(name) != name {
+		return false
+	}
+	if net.ParseIP(name) != nil {
+		return true
+	}
+	for _, l := range strings.Split(name, ".") {
+		if len(l) == 0 || len(l) > 63 || l[0] == '-' || l[len(l)-1] == '-' {
+			return false
+		}
+		for _, v := range l {
+			if !(v >= 'a' && v <= 'z' || v >= '0' && v <= '9' || v == '-') {
+				return false
+			}
+		}
+	}
+	return true
+}
+func (c config) validate() error {
+	p := c.Preferences
+	if p.Port < 1024 || p.Port > 65535 || !slices.Contains([]string{"auto", "proxy", "direct"}, p.Mode) || p.Interval < 15 || p.Interval > 3600 || p.TTL < 1 || p.TTL > 120 || p.Timeout < 300 || p.Timeout > 15000 || p.Rounds < 1 || p.Rounds > 5 || tests[p.Target] == "" {
+		return errors.New("请检查端口、测速目标与时间设置")
+	}
+	if len(c.Groups) > 64 || len(c.Sources) > 32 || len(c.Rules) > 128 {
+		return errors.New("最多支持 32 个订阅、64 个节点组及 128 条业务策略")
+	}
+	seen := map[string]bool{}
+	count := 0
+	for _, s := range c.Sources {
+		if !validName(s.Name) || !validName(s.ID) || seen[s.ID] || len(s.Nodes) == 0 {
+			return errors.New("订阅无效或重复")
+		}
+		seen[s.ID] = true
+		for _, n := range s.Nodes {
+			if n.Source != s.ID || !validName(n.ID) || seen[n.ID] || n.Proxy == nil {
+				return errors.New("节点编号或来源无效")
+			}
+			seen[n.ID] = true
+			count++
+		}
+	}
+	if count > 4096 {
+		return errors.New("节点总数不能超过 4096 个")
+	}
+	names, ids := map[string]bool{}, map[string]bool{}
+	for _, g := range c.Groups {
+		if !validName(g.ID) || ids[g.ID] || !validName(g.Name) || names[g.Name] || g.Limit < 1 || g.Limit > 5000 || !slices.Contains([]string{"balance", "stable", "speed", "order", "cost"}, g.Style) {
+			return errors.New("请检查组名、顺序和延迟上限，组名不能重复")
+		}
+		names[g.Name] = true
+		ids[g.ID] = true
+		for _, list := range [][]string{g.Include, g.Exclude, g.Regions, g.Sources} {
+			if len(list) > 4096 {
+				return errors.New("筛选条目过多")
+			}
+			keys := make(map[string]bool, len(list))
+			for _, k := range list {
+				if !validName(k) || keys[k] {
+					return errors.New("请检查重复或无效的筛选条件")
+				}
+				keys[k] = true
+			}
+		}
+	}
+	sites := map[string]bool{}
+	for _, r := range c.Rules {
+		if !validHost(r.Site) || sites[r.Site] || len(r.Groups) == 0 {
+			return errors.New("请输入不重复的域名，并选择优先组")
+		}
+		sites[r.Site] = true
+		known := map[string]bool{}
+		for _, id := range r.Groups {
+			if !ids[id] || known[id] {
+				return errors.New("业务策略引用了无效节点组，请重新选择")
+			}
+			known[id] = true
+		}
+	}
+	return nil
+}
+func index(list []string) map[string]bool {
+	m := make(map[string]bool, len(list))
+	for _, s := range list {
+		m[s] = true
+	}
+	return m
+}
+
+type plan struct {
+	p       Preferences
+	nodes   map[string]feed.Node
+	sources map[string]feed.Quota
+	groups  []Group
+	members map[string][]string
+	byNode  map[string][]int
+	byID    map[string]int
+	order   []string
+	rules   []Rule
+}
+
+func compile(c config) *plan {
+	p := &plan{byNode: map[string][]int{}, byID: map[string]int{}, p: c.Preferences, groups: c.Groups, nodes: map[string]feed.Node{}, members: map[string][]string{}, sources: map[string]feed.Quota{}, rules: c.Rules}
+	for _, s := range c.Sources {
+		if s.Disabled {
+			continue
+		}
+		p.sources[s.ID] = s.Quota
+		for _, n := range s.Nodes {
+			p.nodes[n.ID] = n
+		}
+	}
+	for i, g := range c.Groups {
+		p.byID[g.ID] = i
+		p.order = append(p.order, g.ID)
+		skip, regions, sources := index(g.Exclude), index(g.Regions), index(g.Sources)
+		ids := make([]string, 0)
+		for _, id := range g.Include {
+			if _, ok := p.nodes[id]; ok && !skip[id] {
+				ids = append(ids, id)
+				skip[id] = true
+			}
+		}
+		if g.Auto {
+			for _, s := range c.Sources {
+				if s.Disabled || len(sources) > 0 && !sources[s.ID] {
+					continue
+				}
+				for _, n := range s.Nodes {
+					if !skip[n.ID] && (len(regions) == 0 || regions[n.Region] || regions[n.City]) {
+						ids = append(ids, n.ID)
+					}
+				}
+			}
+		}
+		p.members[g.ID] = ids
+		for _, id := range ids {
+			p.byNode[id] = append(p.byNode[id], i)
+		}
+	}
+	return p
+}
+func (p *plan) orderFor(host string) ([]string, string) {
+	order, match := p.order, ""
+	for _, r := range p.rules {
+		if len(r.Site) > len(match) && (host == r.Site || strings.HasSuffix(host, "."+r.Site)) {
+			order, match = r.Groups, r.Site
+		}
+	}
+	return order, match
+}
+
+type health struct {
+	MS      int   `json:"ms"`
+	Jitter  int   `json:"jitter"`
+	At      int64 `json:"at"`
+	Fails   int   `json:"fails"`
+	Success int   `json:"success"`
+	Samples int   `json:"samples"`
+	History []int `json:"history"`
+	Avoid   int64 `json:"avoid"`
+}
+type memory struct {
+	id    string
+	until int64
+}
+type logEntry struct {
+	At     int64  `json:"at"`
+	Site   string `json:"site"`
+	Node   string `json:"node"`
+	Reason string `json:"reason"`
+	OK     bool   `json:"ok"`
+	MS     int64  `json:"ms"`
+}
+type routeKey struct{ group, node string }
+type streak struct {
+	bad, good int
+	blocked   bool
+}
+type rank struct {
+	id    string
+	cost  int
+	fresh bool
+}
+type orderKey struct {
+	group string
+	udp   bool
+}
+type rankCache struct {
+	rows  []rank
+	until int64
+}
+type router struct {
+	updates                 uint64
+	mu                      sync.Mutex
+	plan                    *plan
+	samples                 map[string]health
+	streaks                 map[routeKey]streak
+	sites                   map[string]memory
+	faults                  map[string]memory
+	cache                   map[orderKey]rankCache
+	pinned                  memory
+	events                  []logEntry
+	direct, proxied, failed uint64
+}
+
+func newRouter(p *plan) *router {
+	return &router{plan: p, samples: map[string]health{}, streaks: map[routeKey]streak{}, sites: map[string]memory{}, faults: map[string]memory{}, cache: map[orderKey]rankCache{}}
+}
+func (r *router) reset(p *plan) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if p.p.Target != r.plan.p.Target {
+		clear(r.samples)
+	}
+	r.plan = p
+	clear(r.streaks)
+	clear(r.cache)
+	clear(r.sites)
+	clear(r.faults)
+	for id := range r.samples {
+		if _, ok := p.nodes[id]; !ok {
+			delete(r.samples, id)
+		}
+	}
+	if _, ok := p.nodes[r.pinned.id]; !ok {
+		r.pinned = memory{}
+	}
+	// Rebuild from actual evidence. Editing a label must not erase a quarantine.
+	for id, h := range r.samples {
+		for _, idx := range p.byNode[id] {
+			g := p.groups[idx]
+			var s streak
+			for _, ms := range h.History {
+				s.observe(ms, g.Limit, p.p.Rounds)
+			}
+			r.streaks[routeKey{g.ID, id}] = s
+		}
+	}
+}
+func (s *streak) observe(ms, limit, rounds int) {
+	if ms <= 0 || ms > limit {
+		s.bad++
+		s.good = 0
+		if s.bad >= rounds {
+			s.blocked = true
+		}
+	} else {
+		s.good++
+		s.bad = 0
+		if s.good >= rounds {
+			s.blocked = false
+		}
+	}
+}
+func (r *router) recheck(id string, ms int) {
+	for _, idx := range r.plan.byNode[id] {
+		g := r.plan.groups[idx]
+		k := routeKey{g.ID, id}
+		st := r.streaks[k]
+		st.observe(ms, g.Limit, r.plan.p.Rounds)
+		r.streaks[k] = st
+	}
+}
+func (r *router) sample(id string, ms int, at int64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, ok := r.plan.nodes[id]; !ok {
+		return
+	}
+	h := r.samples[id]
+	r.updates++
+	h.At = at
+	if ms <= 0 {
+		h.Fails++
+	} else {
+		if h.MS > 0 {
+			d := ms - h.MS
+			if d < 0 {
+				d = -d
+			}
+			h.Jitter = (h.Jitter + d) / 2
+		}
+		h.MS = ms
+		h.Fails = 0
+	}
+	h.History = append(slices.Clone(h.History), ms)
+	if len(h.History) > 12 {
+		h.History = h.History[len(h.History)-12:]
+	}
+	h.Samples = len(h.History)
+	h.Success = 0
+	for _, v := range h.History {
+		if v > 0 {
+			h.Success++
+		}
+	}
+	r.samples[id] = h
+	r.recheck(id, ms)
+	clear(r.cache)
+}
+func (r *router) ranks(g Group, udp bool, now int64) []rank {
+	k := orderKey{g.ID, udp}
+	if c, ok := r.cache[k]; ok && c.until > now {
+		return c.rows
+	}
+	rows := make([]rank, 0, len(r.plan.members[g.ID]))
+	for i, id := range r.plan.members[g.ID] {
+		n := r.plan.nodes[id]
+		h := r.samples[id]
+		if udp && !n.UDP || h.Avoid > now {
+			continue
+		}
+		fresh := h.At > 0 && now-h.At <= int64(max(180, r.plan.p.Interval*6))
+		if r.streaks[routeKey{g.ID, id}].blocked {
+			continue
+		}
+		cost := h.MS + h.Jitter + 600*(h.Samples-h.Success)/max(1, h.Samples)
+		switch g.Style {
+		case "order":
+			cost = i
+		case "speed":
+			cost = h.MS
+		case "stable":
+			cost += h.Jitter*3 + 1500*(h.Samples-h.Success)/max(1, h.Samples)
+		case "cost":
+			q := r.plan.sources[n.Source]
+			if n.Rate > 0 {
+				cost += min(5000, int(n.Rate*300))
+			} else {
+				cost += 400
+			}
+			if q.Total > 0 && q.Used >= q.Total-q.Total/10 {
+				cost += 1500
+			}
+		}
+		if h.Fails > 0 || h.MS > g.Limit {
+			cost += 10000
+		}
+		if !fresh {
+			cost = 20000 + i
+		}
+		rows = append(rows, rank{id, cost, fresh})
+	}
+	slices.SortStableFunc(rows, func(a, b rank) int { return a.cost - b.cost })
+	r.cache[k] = rankCache{rows, now + 2}
+	return rows
+}
+func domain(address string) string {
+	h, _, e := net.SplitHostPort(address)
+	if e != nil {
+		h = address
+	}
+	return strings.TrimSuffix(strings.ToLower(h), ".")
+}
+
+type decision struct {
+	Group string `json:"group"`
+	Node  string `json:"node"`
+	Why   string `json:"why"`
+	Rule  string `json:"rule"`
+}
+
+func faultPrefix(network, address string) string {
+	_, port, _ := net.SplitHostPort(address)
+	return network + "|" + domain(address) + "|" + port + "|"
+}
+func (r *router) choose(network, address string) (decision, []string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.chooseLocked(network, address, time.Now().Unix())
+}
+func (r *router) chooseLocked(network, address string, now int64) (decision, []string) {
+	host := domain(address)
+	order, rule := r.plan.orderFor(host)
+	key := network + "|" + host
+	if rule != "" {
+		key = network + "|" + rule
+	}
+	sticky := r.sites[key]
+	// Never materialize a large group's entire membership on the dial path.
+	const maxAttempts = 12
+	out := make([]string, 0, maxAttempts)
+	d := decision{Rule: rule, Why: "暂无达标节点"}
+	prefix := ""
+	if len(r.faults) > 0 {
+		prefix = faultPrefix(network, address)
+	}
+	for _, gid := range order {
+		idx, ok := r.plan.byID[gid]
+		if !ok {
+			continue
+		}
+		rows := r.ranks(r.plan.groups[idx], network == "udp", now)
+		start := len(out)
+		why := "组内优选"
+		var held string
+		pin := r.pinned.until > now
+		remember := r.plan.p.Sticky && sticky.until > now
+		for _, row := range rows {
+			id := row.id
+			if len(out) == maxAttempts && !(pin && id == r.pinned.id || remember && id == sticky.id) {
+				continue
+			}
+			if slices.Contains(out[:start], id) || len(r.faults) > 0 && r.faults[prefix+id].until > now {
+				continue
+			}
+			if len(out) == start && !row.fresh {
+				why = "等待测速，按组内顺序尝试"
+			}
+			if len(out) < maxAttempts {
+				out = append(out, id)
+			}
+			if pin && id == r.pinned.id {
+				why = "临时优先"
+				held = id
+				pin = false
+				remember = false
+			}
+			if remember && id == sticky.id && row.cost < 10000 {
+				held = id
+				why = "沿用站点出口"
+				remember = false
+			}
+			if len(out) == maxAttempts && !pin && !remember {
+				break
+			}
+		}
+		if len(out) == start {
+			continue
+		}
+		if held != "" {
+			j := slices.Index(out[start:], held)
+			if j < 0 {
+				j = len(out) - start - 1
+			}
+			copy(out[start+1:], out[start:start+j])
+			out[start] = held
+		}
+		if start == 0 {
+			d = decision{Group: gid, Node: out[0], Why: why, Rule: rule}
+		}
+		if len(out) == maxAttempts {
+			break
+		}
+	}
+	return d, out
+}
+func (r *router) candidates(network, addr string) []string {
+	_, ids := r.choose(network, addr)
+	return ids
+}
+func (r *router) add(e logEntry) {
+	r.updates++
+	r.events = append(r.events, e)
+	if len(r.events) > 160 {
+		copy(r.events, r.events[len(r.events)-128:])
+		r.events = r.events[:128]
+	}
+}
+func (r *router) log(msg string, ok bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.add(logEntry{At: time.Now().Unix(), Reason: msg, OK: ok})
+}
+func (r *router) report(e gateway.Event) {
+	now := time.Now().Unix()
+	host := domain(e.Address)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !e.OK {
+		r.failed++
+	} else if e.Node == "" {
+		r.direct++
+	} else {
+		r.proxied++
+	}
+	if e.Node != "" && e.OK && r.plan.p.Sticky {
+		_, site := r.plan.orderFor(host)
+		if site == "" {
+			site = host
+		}
+		if len(r.sites) >= 2048 {
+			clear(r.sites)
+		}
+		r.sites[e.Network+"|"+site] = memory{e.Node, now + 600}
+	}
+	if e.Node != "" && !e.OK {
+		if len(r.faults) >= 2048 {
+			clear(r.faults)
+		}
+		r.faults[faultPrefix(e.Network, e.Address)+e.Node] = memory{e.Node, now + 45}
+	}
+	r.add(logEntry{now, host, e.Node, e.Reason, e.OK, e.Duration.Milliseconds()})
+}
