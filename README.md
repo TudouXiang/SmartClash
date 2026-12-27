@@ -102,7 +102,7 @@ SmartClash 不更改系统 TUN 或 DNS。已提交的 HTTP 请求不会自动重
 <details>
 <summary>桌面、Web 与 Orbit 如何共享状态</summary>
 
-同一台 Windows 电脑上，同一用户使用默认配置时，[Orbit 插件](https://github.com/TudouXiang/Orbit/blob/main/SMARTCLASH.md)、桌面和 Web 共用一个代理后台，任意入口均可修改设置。数据默认保存在 `%APPDATA%\SmartClash`。若原先只有 Orbit 插件保存了订阅，会沿用原目录。不同机器各自保存配置。
+同一台 Windows 电脑上，同一用户使用默认配置时，[Orbit 插件](https://github.com/TudouXiang/Orbit/blob/main/docs/smartclash.md)、桌面和 Web 共用一个代理后台，任意入口均可修改设置。数据默认保存在 `%APPDATA%\SmartClash`。若原先只有 Orbit 插件保存了订阅，会沿用原目录。不同机器各自保存配置。
 
 先启动独立 Web 时，退出桌面不会停止它。先启动桌面时，退出托盘也会结束它启动的后台。如果还有其他服务进程运行，首个后台进程退出后由另一进程接手。未确认的预览可能需要重新导入。
 
