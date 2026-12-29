@@ -177,9 +177,35 @@ type record struct {
 	Name string
 	Type int
 	Data string
+	TTL  uint32
 }
 
 func queryResolver(ctx context.Context, endpoint, host string, transport http.RoundTripper) ([]netip.Addr, error) {
+	return queryWithTTL(ctx, endpoint, host, transport, nil)
+}
+
+// Use an independent, certificate-verified connection for the explicit
+// Fake-IP recovery option. Only this transport can keep the resolver warm.
+var publicTransport = &http.Transport{
+	DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, resolvers[0].bootstrap)
+	},
+	IdleConnTimeout: 30 * time.Second, MaxConnsPerHost: 2,
+	MaxResponseHeaderBytes: 16 << 10, ForceAttemptHTTP2: true,
+}
+
+// LookupPublic is only called for explicitly permitted public names. Return
+// the shortest TTL in the answer chain, including aliases, capped at 30s.
+func LookupPublic(ctx context.Context, host string) ([]netip.Addr, time.Duration, error) {
+	if !publicHost(host) {
+		return nil, 0, errAddress
+	}
+	ttl := 30 * time.Second
+	ips, err := queryWithTTL(ctx, resolvers[0].endpoint, host, publicTransport, &ttl)
+	return ips, ttl, err
+}
+
+func queryWithTTL(ctx context.Context, endpoint, host string, transport http.RoundTripper, ttl *time.Duration) ([]netip.Addr, error) {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	for _, q := range []struct {
@@ -201,7 +227,7 @@ func queryResolver(ctx context.Context, endpoint, host string, transport http.Ro
 		if err != nil || len(raw) > 32<<10 || resp.StatusCode != http.StatusOK {
 			return nil, errDNS
 		}
-		ips, err := readAddresses(raw, host, q.code)
+		ips, err := readAddresses(raw, host, q.code, ttl)
 		if err != nil || len(ips) > 0 {
 			return ips, err
 		}
@@ -209,7 +235,7 @@ func queryResolver(ctx context.Context, endpoint, host string, transport http.Ro
 	return nil, errDNS
 }
 
-func readAddresses(raw []byte, host string, kind int) ([]netip.Addr, error) {
+func readAddresses(raw []byte, host string, kind int, ttl *time.Duration) ([]netip.Addr, error) {
 	var answer struct {
 		Status   *int
 		TC       bool
@@ -241,7 +267,13 @@ func readAddresses(raw []byte, host string, kind int) ([]netip.Addr, error) {
 			if domain(rr.Name) != owner {
 				continue
 			}
+			if ttl != nil && (rr.Type == 5 || rr.Type == kind) {
+				*ttl = min(*ttl, time.Duration(rr.TTL)*time.Second)
+			}
 			if rr.Type == 5 {
+				if next != "" && next != domain(rr.Data) {
+					return nil, errDNS
+				}
 				next = domain(rr.Data)
 				continue
 			}

@@ -60,6 +60,15 @@ func failureLabel(reason string) string {
 func (s *Service) view(light bool) any { return s.snapshot(light, "") }
 
 func (s *Service) snapshot(light bool, since string) any {
+	return s.snapshotView(light, since, "all", "", "", 0, false)
+}
+
+// snapshotView keeps the original unfiltered response for existing clients.
+// A remote low-bandwidth page can instead ask for the current view, retain
+// previously received samples while idle, and append log entries after a
+// sequence number. The server must do this before JSON serialisation: gzip
+// alone still requires sending and reconstructing the same large object.
+func (s *Service) snapshotView(light bool, since, scope, epoch, knownHealth string, after uint64, delta bool) any {
 	s.capture.RLock()
 	defer s.capture.RUnlock()
 	v := s.live.Load()
@@ -67,8 +76,15 @@ func (s *Service) snapshot(light bool, since string) any {
 	out := map[string]any{"revision": v.c.Revision, "enabled": v.c.Enabled, "running": v.gw != nil && (v.core == nil || v.core.Alive()), "warning": v.warning, "testing": s.testing.Load(), "progress": s.progress.Load(), "total": s.total.Load(), "rollback": v.rollback}
 	r.mu.Lock()
 	now := time.Now().Unix()
-	stamp := v.c.Revision + "." + strconv.FormatUint(r.updates, 36) + "." + strconv.Itoa(int(out["progress"].(int32))) + "." + strconv.FormatBool(out["testing"].(bool)) + "." + strconv.FormatBool(out["running"].(bool)) + "." + strconv.FormatInt(now/15, 36)
-	if since != "" && since == stamp {
+	healthStamp := r.epoch + "." + strconv.FormatUint(r.healthVersion, 36)
+	if delta || !light {
+		healthStamp += "." + strconv.FormatInt(r.expiry(now), 36)
+	}
+	stamp := v.c.Revision + "." + healthStamp + "." + strconv.FormatUint(r.updates, 36) + "." + strconv.Itoa(int(out["progress"].(int32))) + "." + strconv.FormatBool(out["testing"].(bool)) + "." + strconv.FormatBool(out["running"].(bool)) + "." + scope
+	if !delta {
+		stamp += "." + strconv.FormatInt(now/15, 36)
+	}
+	if since != "" && since == stamp && (epoch == "" || epoch == r.epoch) {
 		r.mu.Unlock()
 		return map[string]any{"unchanged": true}
 	}
@@ -82,32 +98,55 @@ func (s *Service) snapshot(light bool, since string) any {
 	out["direct"] = r.direct
 	out["proxied"] = r.proxied
 	out["failed"] = r.failed
-	out["events"] = slices.Clone(r.events)
-	samples := make(map[string]sampleView, len(r.samples))
-	for k, h := range r.samples {
-		v := sampleView{health: h}
-		if h.Fails > 0 {
-			v.Failure = failureLabel(h.Reason)
-		}
-		samples[k] = v
-	}
-	out["samples"] = samples
-	if !light {
-		out["members"] = r.plan.members
-	}
-	good := map[string]int{}
-	for _, g := range r.plan.groups {
-		n := 0
-		for _, row := range r.ranks(g, false, now) {
-			if row.fresh && row.cost < 10000 {
-				n++
+	if scope == "trace" || scope == "all" {
+		// A reset or restart invalidates even an in-range cursor. After ring eviction
+		// replace the client's log instead of joining two disconnected histories.
+		events := r.events
+		appendOnly := delta && (epoch == "" || epoch == r.epoch) && after <= r.updates && (len(events) == 0 || after >= events[0].Seq-1)
+		next := uint64(0)
+		if appendOnly {
+			next = after
+			for len(events) > 0 && events[0].Seq <= after {
+				events = events[1:]
 			}
 		}
-		good[g.ID] = n
+		if len(events) > 0 {
+			next = events[len(events)-1].Seq
+		}
+		out["events"], out["eventsNext"], out["eventsEpoch"] = slices.Clone(events), next, r.epoch
+		out["eventsDelta"], out["eventsReset"] = appendOnly, !appendOnly
 	}
-	out["good"] = good
+	// Connection events update counters frequently. Reuse the full health history
+	// in the browser until a probe, manual action or timeout changes it.
+	if scope == "all" || scope == "groups" && (!delta || knownHealth != healthStamp) {
+		out["healthStamp"] = healthStamp
+		if !light || scope == "groups" && knownHealth == "" {
+			out["members"] = r.plan.members
+		}
+		samples := make(map[string]sampleView, len(r.samples))
+		for k, h := range r.samples {
+			v := sampleView{health: h}
+			if h.Fails > 0 {
+				v.Failure = failureLabel(h.Reason)
+			}
+			samples[k] = v
+		}
+		out["samples"] = samples
+		good := map[string]int{}
+		for _, g := range r.plan.groups {
+			n := 0
+			for _, row := range r.ranks(g, false, now) {
+				if row.fresh && row.cost < 10000 {
+					n++
+				}
+			}
+			good[g.ID] = n
+		}
+		out["good"] = good
+	}
 	r.mu.Unlock()
-	if !light {
+	// A revision change triggers one complete reload in the browser.
+	if !light || !delta && scope == "sources" {
 		sources := make([]any, 0, len(v.c.Sources))
 		for _, f := range v.c.Sources {
 			nodes := make([]any, 0, len(f.Nodes))
@@ -118,8 +157,12 @@ func (s *Service) snapshot(light bool, since string) any {
 		}
 		out["core"] = runner.Binary() != ""
 		out["sources"] = sources
+	}
+	if !light || !delta && scope == "settings" {
 		out["groups"] = v.c.Groups
 		out["rules"] = v.c.Rules
+	}
+	if !light || !delta && (scope == "settings" || scope == "sources") {
 		out["preferences"] = v.c.Preferences
 	}
 	return out
@@ -127,9 +170,10 @@ func (s *Service) snapshot(light bool, since string) any {
 func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	light := r.URL.Query().Get("live") == "1"
 	if r.Method == http.MethodGet {
-		if host := r.URL.Query().Get("host"); host != "" {
+		query := r.URL.Query()
+		light := query.Get("live") == "1"
+		if host := query.Get("host"); host != "" {
 			host = strings.ToLower(strings.TrimSpace(host))
 			if !validHost(host) {
 				http.Error(w, "请输入域名或 IP，无需网址前缀", 400)
@@ -137,10 +181,10 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			v := s.live.Load()
 			network := "tcp"
-			if r.URL.Query().Get("udp") == "1" {
+			if query.Get("udp") == "1" {
 				network = "udp"
 			}
-			port, e := strconv.Atoi(r.URL.Query().Get("port"))
+			port, e := strconv.Atoi(query.Get("port"))
 			if e != nil || port < 1 || port > 65535 {
 				port = 443
 			}
@@ -155,7 +199,21 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			_ = json.NewEncoder(w).Encode(map[string]any{"choice": d, "ids": ids, "cached": cached, "direct": direct})
 			return
 		}
-		_ = json.NewEncoder(w).Encode(s.snapshot(light, r.URL.Query().Get("since")))
+		scope := query.Get("scope")
+		if scope != "groups" && scope != "trace" && scope != "settings" && scope != "sources" {
+			scope = "all"
+		}
+		delta := query.Get("delta") == "1"
+		var after uint64
+		if raw := query.Get("after"); raw != "" {
+			parsed, err := strconv.ParseUint(raw, 10, 64)
+			if err != nil {
+				http.Error(w, "记录位置无效", 400)
+				return
+			}
+			after = parsed
+		}
+		_ = json.NewEncoder(w).Encode(s.snapshotView(light, query.Get("since"), scope, query.Get("epoch"), query.Get("health"), after, delta))
 		return
 	}
 	if r.Method != http.MethodPost {
@@ -222,6 +280,9 @@ func (s *Service) edit(v *runtime, a command) error {
 		}
 	case "settings":
 		c.Preferences = a.Preferences
+		if c.Preferences.LowBandwidth && c.Preferences.Interval < lowBandwidthSeconds {
+			c.Preferences.Interval = lowBandwidthSeconds
+		}
 	case "groups":
 		c.Groups = slices.Clone(a.Groups)
 		before := map[string]bool{}
@@ -272,6 +333,7 @@ func (s *Service) edit(v *runtime, a command) error {
 		}
 		until := time.Now().Unix() + int64(a.Minutes)*60
 		r.updates++
+		r.healthVersion++
 		if a.Op == "pin" {
 			r.pinned = memory{a.ID, until}
 		} else {
@@ -288,6 +350,9 @@ func (s *Service) edit(v *runtime, a command) error {
 		r.mu.Lock()
 		clear(r.sites)
 		clear(r.faults)
+		clear(r.passive)
+		r.activityAt = 0
+		r.epoch = rand.Text()
 		r.events = nil
 		r.updates++
 		r.direct = 0

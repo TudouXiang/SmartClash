@@ -87,6 +87,7 @@ type attempt struct {
 	// so its independent resolver can recover from a failed public DNS query.
 	targets                                     []string
 	local, cached, trial, attempted, directOnly bool
+	dialed, synthetic                           bool
 	skipSuccess                                 bool
 	ids                                         []string
 	pos                                         int
@@ -145,6 +146,7 @@ func (s *Server) plan(ctx context.Context, network, address string) *attempt {
 			}
 			ip = ip.Unmap()
 			if skipFake && fakeIP.Contains(ip) {
+				r.synthetic = true
 				continue
 			}
 			r.local = r.local || protectedIP(ip)
@@ -177,6 +179,20 @@ func (r *attempt) dialDirect() net.Conn {
 	r.attempted = true
 	r.node = ""
 	r.timeStarted = time.Now()
+	if len(r.targets) == 0 && r.synthetic && r.cfg.RealDNS && r.cfg.Mode == "auto" && !r.local && !r.from.tailnet && r.cfg == r.s.config.Load() {
+		host, port, _ := net.SplitHostPort(r.address)
+		// Reserve part of the original direct budget for the actual dial.
+		ctx, cancel := context.WithTimeout(r.parent, time.Until(r.deadline)*2/3)
+		ips := r.s.publicDNS.resolve(ctx, host)
+		cancel()
+		for _, ip := range ips {
+			if protectedIP(ip) {
+				r.targets = nil
+				break
+			}
+			r.targets = append(r.targets, net.JoinHostPort(ip.String(), port))
+		}
+	}
 	for i, a := range r.targets {
 		budget := time.Until(r.deadline)
 		if budget <= 0 {
@@ -186,6 +202,7 @@ func (r *attempt) dialDirect() net.Conn {
 			budget = max(budget/2, min(budget, 250*time.Millisecond))
 		}
 		ctx, cancel := context.WithTimeout(r.parent, budget)
+		r.dialed = true
 		c, err := r.s.direct(ctx, r.network, a)
 		cancel()
 		if err == nil {
@@ -211,7 +228,14 @@ func (r *attempt) next() net.Conn {
 			return c
 		}
 		if r.directOnly {
-			r.report(false, "直连失败")
+			switch {
+			case r.dialed:
+				r.report(false, "直连失败")
+			case len(r.targets) == 0:
+				r.report(false, "没有可用的直连地址，未拨号")
+			default:
+				r.report(false, "直连预算已用尽，未拨号")
+			}
 			return nil
 		}
 	}
@@ -265,12 +289,18 @@ func (r *attempt) success() {
 		r.report(true, "使用指定代理线路")
 	case r.cached:
 		r.report(true, "命中近期成功的代理线路")
+	case !r.dialed && !r.trial:
+		reason := "没有可用的直连地址，已使用代理"
+		if len(r.targets) > 0 {
+			reason = "直连预算已用尽，未拨号，已使用代理"
+		} else if r.synthetic {
+			reason = "仅获得虚拟地址，未直连，已使用代理"
+		}
+		r.report(true, reason)
 	default:
 		// Never renew on a hit. Once the TTL expires the next session must try
 		// direct, even for extremely busy destinations.
-		if r.attempted || r.trial {
-			r.s.remember(r.cfg, r.key, r.cfg.TTL, false)
-		}
+		r.s.remember(r.cfg, r.key, r.cfg.TTL, false)
 		r.report(true, "直连失败，代理回退成功")
 	}
 }

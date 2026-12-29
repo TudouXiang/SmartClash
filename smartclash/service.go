@@ -166,6 +166,7 @@ func (s *Service) install(c config, save bool, reason string) error {
 			}
 		}
 		cfg = gateway.Config{Mode: pref.Mode, Timeout: time.Duration(pref.Timeout) * time.Millisecond, TTL: time.Duration(pref.TTL) * time.Minute, Candidates: n.rt.candidates, Report: n.rt.report,
+			RealDNS: pref.RealDNS,
 			Dial: func(ctx context.Context, network, id, address string) (net.Conn, error) {
 				if n.core == nil {
 					return nil, errors.New("内核未运行")
@@ -277,15 +278,19 @@ func (s *Service) loop() {
 						v = s.live.Load()
 					}
 				}
-			} else if v.core != nil && now.After(s.nextProbe) && !s.testing.Load() {
-				ids := s.rotate(v)
+			} else if v.c.Preferences.LowBandwidth && v.core != nil && s.nextProbe.IsZero() {
+				// Start the low bandwidth period at boot (or after recovery).
+				// This doesn't count as activity and makes no network request.
+				s.nextProbe = now.Add(lowBandwidthGap(v.c.Preferences))
+			} else if v.core != nil && !now.Before(s.nextProbe) && !s.testing.Load() {
+				ids, gap := s.nextBatch(v, now)
 				if len(ids) > 0 {
 					s.test(v, ids, false)
 				}
-				s.nextProbe = now.Add(time.Duration(v.c.Preferences.Interval) * time.Second)
+				s.nextProbe = now.Add(gap)
 			}
 			var src string
-			if v.c.Preferences.Refresh && v.c.Enabled && !s.broken && s.pending == nil && now.After(s.fetchAt) {
+			if v.c.Preferences.Refresh && v.c.Enabled && !s.broken && s.pending == nil && now.After(s.fetchAt) && (!v.c.Preferences.LowBandwidth || v.rt.active(now)) {
 				s.fetchAt = now.Add(5 * time.Minute)
 				src = s.dueSource(v.c.Sources, now.Unix())
 			}
@@ -295,6 +300,91 @@ func (s *Service) loop() {
 			}
 		}
 	}
+}
+
+// Low bandwidth uses a separate, deliberately small batch. The first tick
+// arms the timer without network I/O. Idle rounds still advance the schedule
+// over time, so becoming busy cannot trigger an overdue burst. Only recent
+// local traffic, excluding management-plane forwarded events, is a trigger.
+func (s *Service) nextBatch(v *runtime, now time.Time) ([]string, time.Duration) {
+	p := v.c.Preferences
+	gap := time.Duration(p.Interval) * time.Second
+	if !p.LowBandwidth {
+		return s.rotate(v), gap
+	}
+	gap = lowBandwidthGap(p)
+	if !v.rt.active(now) {
+		return nil, gap
+	}
+	return s.rotateLowBandwidth(v, now.Unix()), gap
+}
+
+func (r *router) active(at time.Time) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	gap := int64(lowBandwidthGap(r.plan.p) / time.Second)
+	return r.activityAt > 0 && at.Unix() >= r.activityAt && at.Unix()-r.activityAt <= gap
+}
+
+func (s *Service) rotateLowBandwidth(v *runtime, now int64) []string {
+	r := v.rt
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	// Index recent successes once. A node can belong to several subscriptions
+	// and groups, and repeatedly scanning every site here blocks the data path.
+	recent := make(map[string]int64)
+	for _, hint := range r.passive {
+		if hint.successAt > hint.failedAt && now-hint.successAt <= lowBandwidthSeconds && hint.successAt > recent[hint.node] {
+			recent[hint.node] = hint.successAt
+		}
+	}
+	var primary string
+	var lastSuccess int64
+	for _, g := range r.plan.groups {
+		for _, row := range r.ranks(g, false, now) {
+			if primary == "" || recent[row.id] > lastSuccess {
+				primary, lastSuccess = row.id, recent[row.id]
+			}
+		}
+	}
+	// Rotate the second slot even if the first candidate stays healthy.
+	// Include temporarily blocked nodes so they can recover. A manual avoid
+	// is respected until expiry. byNode gives each overlapping member one turn.
+	var own, other []string
+	firstGroup := -1
+	if primary != "" {
+		firstGroup = r.plan.byNode[primary][0]
+	}
+	for i, g := range r.plan.groups {
+		for _, id := range r.plan.members[g.ID] {
+			if id == primary || r.plan.byNode[id][0] != i || r.samples[id].Avoid > now {
+				continue
+			}
+			if i == firstGroup {
+				own = append(own, id)
+			} else {
+				other = append(other, id)
+			}
+		}
+	}
+	ids := make([]string, 0, 2)
+	if primary != "" {
+		ids = append(ids, primary)
+	}
+	pool, index := other, s.cursor
+	if len(own) > 0 && len(other) > 0 {
+		if index%2 != 0 {
+			pool = own
+		}
+		index /= 2
+	} else if len(other) == 0 {
+		pool = own
+	}
+	if len(pool) > 0 {
+		ids = append(ids, pool[index%len(pool)])
+	}
+	s.cursor++
+	return ids
 }
 
 // Deduplicate overlapping groups. Keep testing the active candidate and
@@ -358,7 +448,8 @@ func (s *Service) test(v *runtime, ids []string, manual bool) error {
 		}
 		var wg sync.WaitGroup
 		jobs := make(chan string)
-		for range min(4, len(ids)) {
+		workers := probeWorkers(len(ids), manual, v.c.Preferences.LowBandwidth)
+		for range workers {
 			wg.Go(func() {
 				for id := range jobs {
 					if s.ctx.Err() != nil || s.generation.Load() != gen {
@@ -381,6 +472,13 @@ func (s *Service) test(v *runtime, ids []string, manual bool) error {
 		}
 	})
 	return nil
+}
+
+func probeWorkers(count int, manual, lowBandwidth bool) int {
+	if !manual && lowBandwidth {
+		return min(1, count)
+	}
+	return min(4, count)
 }
 
 // Changing targets and publishing results use the same lock order as snapshot.

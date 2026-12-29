@@ -140,7 +140,9 @@ const smartClashDesk = (() => {
     editorCount,
     traceTarget,
     logQuery,
-    latest
+    latest,
+    logCursor = 0,
+    logEpoch = ''
   async function call(body = null, query = '') {
     const endpoint = 'smartclash' + query
     if (!solo) return api(endpoint, body, session.signal)
@@ -153,6 +155,8 @@ const smartClashDesk = (() => {
     if (!r.ok) throw Error(await r.text())
     return r.json()
   }
+  const saving = () =>
+    !!data?.preferences?.lowBandwidth || (!solo && typeof state !== 'undefined' && !!state?.lowBandwidth)
   function hide() {
     clearTimeout(timer)
     clearTimeout(toastTimer)
@@ -162,6 +166,8 @@ const smartClashDesk = (() => {
       root.onclick = root.oninput = root.onchange = null
     }
     root = session = data = nodes = editor = fn = null
+    logCursor = 0
+    logEpoch = ''
   }
   async function show(el) {
     hide()
@@ -172,6 +178,8 @@ const smartClashDesk = (() => {
     selected = search = logQuery = ''
     sort = 'original'
     limit = 60
+    logCursor = 0
+    logEpoch = ''
     demo = dirty = busy = polling = false
     traceTarget = 'github.com'
     latest = 0
@@ -182,7 +190,7 @@ const smartClashDesk = (() => {
       'visibilitychange',
       () => {
         clearTimeout(timer)
-        if (!document.hidden) refresh()
+        if (!document.hidden) refresh(!!data)
       },
       { signal: session.signal },
     )
@@ -200,49 +208,54 @@ const smartClashDesk = (() => {
     data.sources ||= []
     nodes = new Map(data.sources.flatMap((s) => s.nodes.map((n) => [n.id, n])))
     selected = active()?.id || ''
+    logCursor = d.eventsNext || (d.events || []).at(-1)?.seq || 0
+    logEpoch = d.eventsEpoch || ''
   }
   function schedule() {
     clearTimeout(timer)
-    if (root && !document.hidden) timer = setTimeout(() => refresh(true), data?.testing ? 900 : 1500)
+    if (root && !document.hidden)
+      timer = setTimeout(() => refresh(true), saving() ? (data?.testing ? 3000 : 15000) : data?.testing ? 900 : 1500)
   }
   async function refresh(live = false) {
-    if (!root || polling || busy || demo) return
+    if (!root || polling || busy || demo || (saving() && document.hidden)) return
     const s = session,
       v = latest
+    const scope = tab === 'rules' ? 'settings' : tab
+    const query = new URLSearchParams({ live: '1', since: data?.stamp || '' })
+    if (saving()) {
+      query.set('scope', scope)
+      query.set('delta', '1')
+      if (scope === 'trace') {
+        query.set('after', logCursor)
+        if (logEpoch) query.set('epoch', logEpoch)
+      }
+      if (scope === 'groups' && data?.healthStamp) query.set('health', data.healthStamp)
+    }
     polling = true
     try {
-      const d = await call(
-        null,
-        live && data ? '?live=1&since=' + encodeURIComponent(data.stamp || '') : '',
-      )
+      const d = await call(null, live && data ? '?' + query : '')
       if (s !== session || v !== latest || d.unchanged) return
       if (data && (dirty || q('dialog[open]')) && d.revision !== data.revision) {
         toast('配置已在其他窗口修改，请关闭编辑器并刷新')
         return
       }
       if (!data || !live || d.revision !== data.revision) {
-        if (!d.sources) {
+        if (!d.sources || !d.groups) {
           const fresh = await call()
           if (s !== session || v !== latest) return
           accept(fresh)
         } else accept(d)
         if (!dirty && !q('dialog[open]')) render()
       } else {
-        const changed =
-          data.stamp !== d.stamp ||
-          data.running !== d.running ||
-          data.direct !== d.direct ||
-          data.proxied !== d.proxied ||
-          data.failed !== d.failed ||
-          data.warning !== d.warning ||
-          data.pinned !== d.pinned ||
-          data.testing !== d.testing ||
-          data.progress !== d.progress ||
-          data.events?.at(-1)?.at !== d.events?.at(-1)?.at ||
-          data.events?.at(-1)?.atMs !== d.events?.at(-1)?.atMs ||
-          data.chosen.node !== d.chosen.node ||
-          Object.keys(d.samples).some((id) => data.samples[id]?.at !== d.samples[id].at)
-        data = { ...data, ...d, pinned: d.pinned, until: d.until }
+        const next = { ...data, ...d, pinned: d.pinned, until: d.until }
+        if (d.eventsDelta) next.events = [...(data.events || []), ...(d.events || [])].slice(-160)
+        else if (d.eventsReset) next.events = d.events || []
+        if (d.eventsNext !== undefined) logCursor = d.eventsNext
+        if (d.eventsEpoch !== undefined) logEpoch = d.eventsEpoch
+        const changed = data.stamp !== next.stamp || !next.stamp
+        const redrawNodes = !!d.samples || next.chosen?.node !== data.chosen?.node || next.pinned !== data.pinned
+        const redrawGroups = !!d.members || next.chosen?.group !== data.chosen?.group
+        data = next
         if (changed && (dirty || q('dialog[open]'))) {
           data.stamp = ''
           return
@@ -255,8 +268,8 @@ const smartClashDesk = (() => {
           }
           updateHeader()
           if (tab === 'groups') {
-            paintRail()
-            paintNodes()
+            if (redrawGroups) paintRail()
+            if (redrawNodes) paintNodes()
           }
           if (tab === 'trace') paintLog()
         }
@@ -273,7 +286,8 @@ const smartClashDesk = (() => {
     } finally {
       if (s === session) {
         polling = false
-        schedule()
+        if (saving() && scope !== (tab === 'rules' ? 'settings' : tab)) refresh(true)
+        else schedule()
       }
     }
   }
@@ -793,9 +807,15 @@ const smartClashDesk = (() => {
  ${toggle('sticky', '记住站点最近成功的节点 · 10 分钟', p.sticky)}
  <div class="sc-section"><h3>线路检查</h3></div>
  ${row('探测地址', '各目标分开记录，切回可查看近期结果', select('target', targets, p.target))}
- ${row('自动检查间隔', '秒，仅在运行中分批检查', number('interval', p.interval, 15, 3600))}
+ ${row('自动检查间隔', '秒，仅在运行中分批检查，低带宽模式至少 300 秒', number('interval', p.interval, p.lowBandwidth ? 300 : 15, 3600))}
  ${row('连续确认次数', '超限或恢复需要连续达到的次数', number('rounds', p.rounds, 1, 5))}
  ${toggle('refresh', '运行时每 6 小时自动更新远程订阅', p.refresh)}
+ <div class="sc-section"><h3>本机直连地址解析</h3><small>只有系统返回虚拟地址时才尝试补查，不影响其他域名。</small></div>
+ ${toggle('realDNS', '虚拟地址补查 · 仅这四个测试站点', p.realDNS)}
+ <p class="sc-note">本机直连优先时，仅当系统只返回虚拟地址，才将 github.com、www.baidu.com、www.gstatic.com、registry-1.docker.io 中命中的域名发给阿里公共 DNS 加密解析。</p>
+ <div class="sc-section"><h3>弱网省流</h3><small>空闲时暂停自动巡检，有业务才按需检查。手动测速不受影响。</small></div>
+ ${toggle('lowBandwidth', '开启低带宽模式 · 每轮最多 2 个节点，单路检查', p.lowBandwidth)}
+ <p class="sc-note">当前页每 15 秒更新，测速时每 3 秒更新，切到后台即暂停。空闲时也暂停自动更新订阅。</p>
  <div class="sc-wide sc-section">${btn('undo', '恢复上次配置', 'sync', '', data.rollback ? '' : 'disabled')}<button type="submit" class="sc-btn sc-main">保存设置</button></div></form>`
     el.querySelector('form').onsubmit = (e) => {
       e.preventDefault()
@@ -869,6 +889,14 @@ const smartClashDesk = (() => {
     if (t.name === 'sort') {
       sort = t.value
       paintNodes()
+    }
+    if (t.name === 'lowBandwidth' && t.closest('.sc-settings')) {
+      const interval = q('.sc-settings [name="interval"]')
+      if (interval) {
+        interval.min = t.checked ? '300' : '15'
+        if (!t.checked && +interval.value < 15) interval.value = '15'
+        if (t.checked && +interval.value < 300) interval.value = '300'
+      }
     }
     if (t.id === 'sc-file') {
       const f = t.files[0]
@@ -945,6 +973,7 @@ const smartClashDesk = (() => {
         tab = id
         dirty = false
         render()
+        if (saving()) refresh(true)
       }
       if (dirty) return ask('放弃未保存的设置？', '离开后将恢复原来的设置。', '放弃', go)
       return go()
@@ -1068,7 +1097,7 @@ const smartClashDesk = (() => {
         () => action('undo', {}, '已恢复配置'),
       )
   }
-  return { show, hide, refresh }
+  return { show, hide, refresh, bandwidthChanged: () => refresh(true) }
 })()
 if (document.getElementById('smartclash-root'))
   smartClashDesk.show(document.getElementById('smartclash-root'))

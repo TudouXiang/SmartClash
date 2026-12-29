@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestPinSubscriptionTarget(t *testing.T) {
@@ -143,6 +144,22 @@ func TestEncryptedDNS(t *testing.T) {
 				t.Fatalf("received %v / %v", ips, err)
 			}
 		})
+	}
+}
+
+func TestPublicDNSAnswerTTL(t *testing.T) {
+	const begin = `{"Status":0,"Question":{"name":"github.com","type":1},"Answer":[{"name":"github.com","type":5,"data":"cdn.example.org","TTL":6},{"name":"cdn.example.org","type":1,"data":"1.1.1.1"`
+	for _, test := range []struct {
+		tail    string
+		seconds int
+	}{
+		{`,"TTL":70}]}`, 6}, {`,"TTL":2}]}`, 2}, {`}]}`, 0},
+	} {
+		ttl := 30 * time.Second
+		ips, err := readAddresses([]byte(begin+test.tail), "github.com", 1, &ttl)
+		if err != nil || len(ips) != 1 || ttl != time.Duration(test.seconds)*time.Second {
+			t.Fatal(ips, err, ttl)
+		}
 	}
 }
 

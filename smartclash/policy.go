@@ -3,6 +3,7 @@
 package smartclash
 
 import (
+	"crypto/rand"
 	"errors"
 	"net"
 	"slices"
@@ -43,15 +44,17 @@ type Rule struct {
 	Groups []string `json:"groups"`
 }
 type Preferences struct {
-	Port     int    `json:"port"`
-	Mode     string `json:"mode"`
-	Interval int    `json:"interval"`
-	Target   string `json:"target"`
-	Timeout  int    `json:"timeout"`
-	TTL      int    `json:"ttl"`
-	Refresh  bool   `json:"refresh"`
-	Sticky   bool   `json:"sticky"`
-	Rounds   int    `json:"rounds"`
+	Port         int    `json:"port"`
+	Mode         string `json:"mode"`
+	Interval     int    `json:"interval"`
+	Target       string `json:"target"`
+	Timeout      int    `json:"timeout"`
+	TTL          int    `json:"ttl"`
+	Refresh      bool   `json:"refresh"`
+	Sticky       bool   `json:"sticky"`
+	Rounds       int    `json:"rounds"`
+	LowBandwidth bool   `json:"lowBandwidth"`
+	RealDNS      bool   `json:"realDNS"`
 }
 type config struct {
 	Revision    string      `json:"revision"`
@@ -239,6 +242,7 @@ type memory struct {
 	until int64
 }
 type logEntry struct {
+	Seq     uint64 `json:"seq,omitempty"`
 	At      int64  `json:"at"`
 	AtMS    int64  `json:"atMs,omitempty"`
 	Site    string `json:"site"`
@@ -269,8 +273,10 @@ type rankCache struct {
 	rows  []rank
 	until int64
 }
+
 type router struct {
-	updates                 uint64
+	epoch                   string
+	updates, healthVersion  uint64
 	mu                      sync.Mutex
 	plan                    *plan
 	samples                 map[string]health // active target, also projected by the API
@@ -282,20 +288,85 @@ type router struct {
 	pinned                  memory
 	events                  []logEntry
 	direct, proxied, failed uint64
+	activityAt              int64
+	passive                 map[string]passiveEvidence
+}
+
+type passiveEvidence struct {
+	node      string
+	successAt int64
+	failedAt  int64
+}
+
+const lowBandwidthSeconds = 300
+
+// Freshness covers a whole idle interval in low bandwidth mode. Otherwise
+// six normal probe intervals of silence would erase valid passive evidence
+// before the first permitted refresh.
+func lowBandwidthGap(p Preferences) time.Duration {
+	return time.Duration(max(lowBandwidthSeconds, p.Interval)) * time.Second
+}
+
+// A normal business connection is only a hint for choosing a cheap probe.
+// It does not add probe history, advance a failure streak, or override the
+// user's selection/avoid rules. All health changes still come from tests.
+func (r *router) noteTraffic(e gateway.Event, at time.Time) {
+	now := at.Unix()
+	if !r.plan.p.LowBandwidth || e.Source == "tailscale" || gateway.Protected(e.Address) {
+		return
+	}
+	r.activityAt = now
+	if e.Node == "" {
+		return
+	}
+	if len(r.passive) >= 2048 {
+		clear(r.passive)
+	}
+	key := e.Network + "|" + e.Address
+	if !e.OK {
+		r.noteFailure(key, now)
+		return
+	}
+	old := r.passive[key]
+	// A full success may have already tried another candidate. Until it ages
+	// out, treat the destination as mixed evidence, not a new probe hint.
+	if old.failedAt > 0 && now-old.failedAt <= 45 || old.successAt > 0 && now-old.successAt <= 45 {
+		return
+	}
+	old.node, old.successAt = e.Node, now
+	r.passive[key] = old
+}
+
+func (r *router) noteFailure(key string, now int64) {
+	old := r.passive[key]
+	if old.failedAt > 0 && now-old.failedAt <= 45 {
+		return
+	}
+	old.failedAt = now
+	if old.successAt > 0 && now-old.successAt <= 45 {
+		old.successAt = 0
+	}
+	r.passive[key] = old
 }
 
 func newRouter(p *plan) *router {
 	samples := map[string]health{}
 	return &router{
-		plan: p, samples: samples, byTarget: map[string]map[string]health{p.p.Target: samples},
+		epoch: rand.Text(),
+		plan:  p, samples: samples, byTarget: map[string]map[string]health{p.p.Target: samples},
 		streaks: map[routeKey]streak{}, sites: map[string]memory{}, faults: map[string]memory{}, cache: map[orderKey]rankCache{},
+		passive: map[string]passiveEvidence{},
 	}
 }
 
 // Treat an inactive probe target like an unmeasured one when its last round
 // has expired. A fresh round may then start a new streak without stale votes.
 func (p *plan) freshness() int64 {
-	return int64(max(180, p.p.Interval*6))
+	interval := p.p.Interval
+	if p.p.LowBandwidth {
+		interval = max(lowBandwidthSeconds, interval)
+	}
+	return int64(max(180, interval*6))
 }
 
 func (r *router) reset(p *plan) {
@@ -345,10 +416,13 @@ func (r *router) reset(p *plan) {
 		r.samples = next
 	}
 	r.plan = p
+	r.healthVersion++
 	clear(r.streaks)
 	clear(r.cache)
 	clear(r.sites)
 	clear(r.faults)
+	clear(r.passive)
+	r.activityAt = 0
 	if _, ok := p.nodes[r.pinned.id]; !ok {
 		r.pinned = memory{}
 	}
@@ -446,6 +520,7 @@ func (r *router) sampleResult(id string, ms int, at int64, reason string) {
 		}
 	}
 	r.updates++
+	r.healthVersion++
 	h.At = at
 	if ms <= 0 {
 		ms = 0
@@ -525,6 +600,28 @@ func (r *router) ranks(g Group, udp bool, now int64) []rank {
 	r.cache[k] = rankCache{rows, until}
 	return rows
 }
+
+// expiry returns the next moment at which a visible pin, avoid, or fresh
+// sample changes meaning. Including it in the polling stamp prevents clients
+// from receiving a permanent unchanged response after a timer expires.
+func (r *router) expiry(now int64) int64 {
+	var next int64
+	consider := func(at int64) {
+		if at > now && (next == 0 || at < next) {
+			next = at
+		}
+	}
+	consider(r.pinned.until)
+	ttl := r.plan.freshness()
+	for _, h := range r.samples {
+		consider(h.Avoid)
+		if h.At > 0 {
+			consider(h.At + ttl + 1)
+		}
+	}
+	return next
+}
+
 func domain(address string) string {
 	h, _ := destination(address)
 	return h
@@ -635,6 +732,9 @@ func (r *router) candidates(network, addr string) []string {
 }
 func (r *router) add(e logEntry) {
 	r.updates++
+	if e.Seq == 0 {
+		e.Seq = r.updates
+	}
 	r.events = append(r.events, e)
 	if len(r.events) > 160 {
 		copy(r.events, r.events[len(r.events)-128:])
@@ -656,6 +756,7 @@ func (r *router) report(e gateway.Event) {
 	defer r.mu.Unlock()
 	at := time.Now()
 	now := at.Unix()
+	r.noteTraffic(e, at)
 	if !e.OK {
 		r.failed++
 	} else if e.Node == "" {

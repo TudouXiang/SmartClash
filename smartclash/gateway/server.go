@@ -19,6 +19,7 @@ import (
 // Dial verbatim, with network equal to tcp or udp and a host:port target.
 type Config struct {
 	Mode       string
+	RealDNS    bool
 	Timeout    time.Duration
 	TTL        time.Duration
 	Candidates func(network, address string) []string
@@ -46,8 +47,9 @@ type Server struct {
 	cursor        int
 	datagramSlots chan struct{}
 	// Kept private to allow deterministic, network-free tests.
-	lookup func(context.Context, string, string) ([]net.IP, error)
-	direct func(context.Context, string, string) (net.Conn, error)
+	lookup    func(context.Context, string, string) ([]net.IP, error)
+	direct    func(context.Context, string, string) (net.Conn, error)
+	publicDNS publicResolver
 }
 
 // Relative monotonic durations keep each entry compact and avoid clock
@@ -110,6 +112,7 @@ func (s *Server) Close() {
 		s.exitListener.Close()
 	}
 	s.workers.Wait()
+	s.publicDNS.reset()
 }
 func (s *Server) Clear() {
 	s.mu.Lock()
@@ -120,6 +123,7 @@ func (s *Server) Clear() {
 	s.mu.Unlock()
 }
 func (s *Server) reset() {
+	s.publicDNS.reset()
 	clear(s.routes)
 	s.fifo = nil
 	s.cursor = 0
@@ -136,7 +140,7 @@ func (s *Server) Update(cfg Config) {
 	}
 	s.mu.Lock()
 	prev := s.config.Swap(&cfg)
-	if prev != nil && (prev.Mode != cfg.Mode || prev.TTL != cfg.TTL) {
+	if prev != nil && (prev.Mode != cfg.Mode || prev.TTL != cfg.TTL || prev.RealDNS != cfg.RealDNS) {
 		s.reset()
 	}
 	s.mu.Unlock()

@@ -48,6 +48,10 @@ fn toggle(ui: &mut Ui, value: &mut V) {
     }
 }
 
+fn has_switch(value: &V, key: &str) -> bool {
+    value.get(key).is_some_and(V::is_boolean)
+}
+
 impl Desk {
     pub(crate) fn preferences(&mut self, ui: &mut Ui) {
         let dirty = self.settings != self.d["preferences"];
@@ -129,11 +133,41 @@ impl Desk {
                 "各目标分开记录，切回可查看近期结果",
                 |ui| choice(ui, "target", &mut p["target"], &TARGETS),
             );
+            if has_switch(p, "lowBandwidth") {
+                let was_low = yes(&p["lowBandwidth"]);
+                row(
+                    ui,
+                    "低带宽模式",
+                    "每轮依次检查最多 2 个节点，本机空闲时暂停",
+                    |ui| toggle(ui, &mut p["lowBandwidth"]),
+                );
+                if !was_low && yes(&p["lowBandwidth"]) && num(&p["interval"]) < 300 {
+                    p["interval"] = json!(300);
+                }
+                label(
+                    ui,
+                    "空闲时也暂停自动更新订阅。关闭省流后，最短间隔可设为 15 秒。",
+                    12.,
+                    MUTED,
+                );
+                ui.add_space(6.);
+            }
             row(
                 ui,
                 "检查间隔",
-                "代理运行时分批检查组内节点",
-                |ui| number(ui, &mut p["interval"], 15..=3600, " 秒"),
+                if yes(&p["lowBandwidth"]) {
+                    "低带宽模式至少 300 秒"
+                } else {
+                    "代理运行时分批检查组内节点"
+                },
+                |ui| {
+                    let range = if yes(&p["lowBandwidth"]) {
+                        300..=3600
+                    } else {
+                        15..=3600
+                    };
+                    number(ui, &mut p["interval"], range, " 秒");
+                },
             );
             row(
                 ui,
@@ -144,9 +178,28 @@ impl Desk {
             row(
                 ui,
                 "自动更新订阅",
-                "运行期间每 6 小时检查一次远程订阅",
+                if yes(&p["lowBandwidth"]) {
+                    "每 6 小时一次，省流模式下空闲时暂停"
+                } else {
+                    "运行期间每 6 小时检查一次远程订阅"
+                },
                 |ui| toggle(ui, &mut p["refresh"]),
             );
+            if has_switch(p, "realDNS") {
+                row(
+                    ui,
+                    "虚拟地址补查",
+                    "本机直连优先且系统仅返回虚拟地址时，通过阿里公共 DNS 加密查询",
+                    |ui| toggle(ui, &mut p["realDNS"]),
+                );
+                label(
+                    ui,
+                    "仅限 github.com、www.baidu.com、www.gstatic.com、registry-1.docker.io。",
+                    12.,
+                    MUTED,
+                );
+                ui.add_space(6.);
+            }
         });
 
         ui.add_space(8.);
