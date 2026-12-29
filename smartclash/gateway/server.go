@@ -20,6 +20,8 @@ import (
 type Config struct {
 	Mode       string
 	RealDNS    bool
+	FollowExit bool
+	ExitActive func() bool
 	Timeout    time.Duration
 	TTL        time.Duration
 	Candidates func(network, address string) []string
@@ -31,6 +33,7 @@ type Event struct {
 	Network, Address, Node, Reason string
 	Source, Device                 string
 	OK                             bool
+	SystemExit                     bool
 	Duration                       time.Duration
 }
 
@@ -140,7 +143,7 @@ func (s *Server) Update(cfg Config) {
 	}
 	s.mu.Lock()
 	prev := s.config.Swap(&cfg)
-	if prev != nil && (prev.Mode != cfg.Mode || prev.TTL != cfg.TTL || prev.RealDNS != cfg.RealDNS) {
+	if prev != nil && (prev.Mode != cfg.Mode || prev.TTL != cfg.TTL || prev.RealDNS != cfg.RealDNS || prev.FollowExit != cfg.FollowExit) {
 		s.reset()
 	}
 	s.mu.Unlock()

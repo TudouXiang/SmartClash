@@ -98,6 +98,18 @@ impl Desk {
                 "SSH、内网和 Tailscale 始终直连",
                 |ui| choice(ui, "mode", &mut p["mode"], &MODES),
             );
+            if has_switch(p, "followExit") {
+                row(
+                    ui,
+                    "跟随 Tailscale 出口",
+                    "直连优先时，本机公网连接交给已选出口，避免二次代理",
+                    |ui| toggle(ui, &mut p["followExit"]),
+                );
+                let reason = text(&self.d["exitRoute"]["reason"]);
+                if !reason.is_empty() {
+                    label(ui, reason, 12., MUTED);
+                }
+            }
             let port_hint = if conflict {
                 "与本机网页端口冲突，请更换端口"
             } else {

@@ -613,6 +613,13 @@
   font-size: 13px;
   align-items: center;
 }
+.sc-entry .sc-btn.sc-log-target {
+  max-width: 100%; min-height: 24px; height: auto; padding: 0; border: 0; background: none;
+  white-space: normal; overflow-wrap: anywhere; text-align: left; color: var(--fg); font-weight: 600;
+}
+.sc-entry .sc-btn.sc-log-target:is(:hover, :focus-visible) { text-decoration: underline; color: var(--violet) }
+.sc-paths[aria-busy] [data-sc] { cursor: wait; opacity: .62 }
+.sc-app .sc-toast { width: max-content }
 .sc-entry .sc-stamp {
   display: flex;
   flex-direction: column;
@@ -1059,3 +1066,59 @@
   line-height: 1.75;
 }
 .sc-review .sc-names summary { cursor: pointer; }
+
+/* Route preview uses the current theme and stays in document flow. */
+.sc-path-title,.sc-path-choices,.sc-path-examples,.sc-path-title .sc-flex { flex-wrap: wrap }
+#sc-exit-status,.sc-path-title #sc-path-count { color: var(--dim); font-size: 12px; font-weight: 450 }
+#sc-exit-status.sc-following { color: var(--sc-mint) }
+.sc-path-tools { display: grid; grid-template-columns: minmax(152px, 20%) minmax(0, 1fr) auto; align-items: center; gap: 10px }
+.sc-path-tools label { position: relative; display: flex; align-items: center; color: var(--dim) }
+.sc-path-tools label svg { position: absolute; left: 13px }
+.sc-path-tools label input[name=domain] { padding-left: 38px !important; color: var(--fg) !important }
+.sc-path-tools button.sc-main { min-height: 40px }
+.sc-path-examples, .sc-path-choices { display: flex; align-items: center; gap: 8px 14px }
+.sc-path-examples { margin-top: 10px }
+.sc-path-examples .sc-btn,.sc-path-row .sc-btn:not(.sc-icon) { min-height: 22px; padding: 0; border: none; border-radius: 0; background: transparent; font-size: 12px; white-space: normal; text-align: left; justify-content: flex-start; overflow-wrap: anywhere }
+.sc-path-examples .sc-btn { color: var(--dim) }
+.sc-path-examples .sc-btn:hover,.sc-path-row .sc-btn:hover { color: var(--violet); background: transparent }
+.sc-route-line { display: flex; align-items: center; gap: 18px; margin: 10px 0 8px; padding: 22px 0 }
+.sc-route-line > div { display: flex; align-items: center; gap: 12px; min-width: 0 }
+.sc-route-line i { display: grid; place-items: center; width: 40px; height: 40px; flex: none; color: var(--violet); border: 1px solid color-mix(in srgb, currentColor 23%,transparent); background: var(--sc-tint); border-radius: 50% }
+.sc-route-line > div:last-child i { color: var(--sc-mint); background: color-mix(in srgb,currentColor 9%,transparent) }
+.sc-route-line b { display: block; margin-top: 2px; font-size: 15px }
+.sc-route-line em { flex: 1; min-width: 20px; height: 1px; background: linear-gradient(90deg,var(--line),var(--violet),var(--line)); position: relative }
+.sc-route-line em:after { content: ''; position: absolute; left: 70%; top: -2px; width: 5px; height: 5px; background: var(--violet); border-radius: 50%; box-shadow: 0 0 9px var(--violet) }
+@media (prefers-reduced-motion:no-preference) {
+  .sc-route-line em:after { animation: sc-travel 850ms ease-in-out both }
+  .sc-route-line em:nth-of-type(2):after { animation-delay: 240ms }
+  @keyframes sc-travel { from { left: 3%; opacity: 0 } 45% { opacity: 1 } to { left: 87%; opacity: .9 } }
+}
+#sc-path-preview p,.sc-path-choices small { overflow-wrap: anywhere }
+#sc-path-preview p { font-size: 13px; color: var(--sub) }
+#sc-path-preview p b { color: var(--fg) }
+.sc-path-choices { padding: 16px 0 24px; border-bottom: 1px solid var(--line) }
+.sc-path-title #sc-path-count { margin-left: 5px }
+.sc-path-row { display: grid; grid-template-columns: minmax(0, 1fr) auto 34px; align-items: center; gap: 20px; min-height: 46px; border-top: 1px solid var(--line); color: var(--dim); font-size: 12px }
+.sc-path-row .sc-btn:not(.sc-icon) { color: var(--fg); font-size: 14px }
+.sc-path-help { padding: 15px 0; border-top: 1px solid var(--line); font-size: 13px; color: var(--dim) }
+.sc-path-help summary { cursor: pointer; color: var(--sub); padding: 4px 0 8px }
+.sc-paths[aria-busy] button { opacity: .6; pointer-events: none }
+.sc-exit-note { line-height: 1.75; font-size: 12px; color: var(--dim); padding-bottom: 10px }
+@media (max-width: 760px) {
+  .sc-path-tools { grid-template-columns: 1fr auto }
+  .sc-path-tools label { grid-column: 1 / -1; grid-row: 1 }
+  .sc-path-tools label input[name=domain] { font-size: 16px }
+  .sc-route-line { gap: 10px; justify-content: space-between }
+  .sc-route-line > div { flex: 1; flex-direction: column; text-align: center; gap: 5px; align-self: flex-start }
+  .sc-route-line b { font-size: 13px }
+  .sc-route-line em { flex: 0 1 38px; margin-top: 20px; align-self: flex-start }
+  .sc-route-line i { width: 36px; height: 36px }
+  .sc-path-choices { gap: 8px }
+  .sc-path-choices small { width: 100% }
+}
+@media (max-width: 480px) {
+  .sc-tabs { gap: 16px }
+  .sc-route-line { gap: 5px }
+  .sc-route-line em { flex-basis: 24px }
+  .sc-path-row { gap: 10px }
+}

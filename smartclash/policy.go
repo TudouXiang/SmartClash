@@ -26,6 +26,12 @@ type Source struct {
 	Disabled bool        `json:"disabled"`
 	Quota    feed.Quota  `json:"quota"`
 	Nodes    []feed.Node `json:"nodes"`
+	// Validators are private server state. URL changes must never reuse them.
+	URLHash    string `json:"urlHash,omitempty"`
+	ETag       string `json:"etag,omitempty"`
+	Modified   string `json:"modified,omitempty"`
+	NextCheck  int64  `json:"nextCheck,omitempty"`
+	RetryAfter int64  `json:"retryAfter,omitempty"`
 }
 
 type Group struct {
@@ -55,6 +61,7 @@ type Preferences struct {
 	Rounds       int    `json:"rounds"`
 	LowBandwidth bool   `json:"lowBandwidth"`
 	RealDNS      bool   `json:"realDNS"`
+	FollowExit   bool   `json:"followExit"`
 }
 type config struct {
 	Revision    string      `json:"revision"`
@@ -312,7 +319,7 @@ func lowBandwidthGap(p Preferences) time.Duration {
 // user's selection/avoid rules. All health changes still come from tests.
 func (r *router) noteTraffic(e gateway.Event, at time.Time) {
 	now := at.Unix()
-	if !r.plan.p.LowBandwidth || e.Source == "tailscale" || gateway.Protected(e.Address) {
+	if !r.plan.p.LowBandwidth || e.Source == "tailscale" || gateway.Protected(e.Address) || e.SystemExit {
 		return
 	}
 	r.activityAt = now

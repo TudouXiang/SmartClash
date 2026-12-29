@@ -48,6 +48,8 @@ def exercise(browser):
     requests = []
     full = state([{"seq": 1, "at": 1700000000, "site": "", "ok": True, "reason": "启动"}])
     full["eventsEpoch"] = "original"
+    full["preferences"]["followExit"] = True
+    full["exitRoute"] = dict(enabled=True, active=False, state="inactive", reason="未选择出口")
     full["healthStamp"] = "health-1"
     trace = dict(revision="v", stamp="v.2", eventsDelta=True, eventsEpoch="original", eventsNext=2,
                  events=[dict(seq=2, at=1700000001, site="local.example", ok=True, reason="新增记录")])
@@ -65,10 +67,14 @@ def exercise(browser):
                 return route.fulfill(json=full)
             if not query:
                 return route.fulfill(json=full)
+            if query.get("dnsPlan") == ["1"]:
+                return route.fulfill(json=dict(revision="initial", protected=["ts.net"],
+                    policy=dict(version=1, gatewayDomains=[], privateDomains=[])))
             if query.get("scope") == ["trace"]:
                 return route.fulfill(json=trace)
             if query.get("scope") == ["settings"]:
-                return route.fulfill(json={"revision": "v", "stamp": "v.1", "preferences": full["preferences"]})
+                return route.fulfill(json={"revision": "v", "stamp": "v.1", "preferences": full["preferences"],
+                                           "exitRoute": full["exitRoute"]})
             return route.fulfill(json=full)
         file = url.path.lstrip("/") or "index.html"
         if file in ("index.html", "smartclash.js", "smartclash.css", "mark.svg"):
@@ -119,6 +125,18 @@ def exercise(browser):
         page.locator('.sc-tabs [data-id="groups"]').click()
     assert requests[-1]["health"] == ["health-1"]
     expect(page.locator(".sc-bars i")).to_have_count(1)
+    page.locator('.sc-tabs [data-id="paths"]').click()
+    page.locator('select[name=device]').select_option('desk')
+    page.locator('[name=domain]').fill('work.example.org')
+    expect(page.locator('#sc-path-preview')).to_contain_text('测试线路')
+    for active in [True, False]:
+        full['exitRoute'].update(active=active, state='active' if active else 'unknown',
+                                 reason='已选出口' if active else '沿用原策略')
+        page.evaluate('smartClashDesk.refresh(true)')
+        expect(page.locator('#sc-path-preview')).to_contain_text('跳过本机节点' if active else '测试线路')
+        expect(page.locator('[name=domain]')).to_have_value('work.example.org')
+        assert requests[-1]['scope'] == ['settings'] and requests[-1]['delta'] == ['1']
+    assert sum('dnsPlan' in query for query in requests) == 1
     page.close()
 
 

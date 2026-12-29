@@ -87,6 +87,7 @@ type attempt struct {
 	// so its independent resolver can recover from a failed public DNS query.
 	targets                                     []string
 	local, cached, trial, attempted, directOnly bool
+	systemExit                                  bool
 	dialed, synthetic                           bool
 	skipSuccess                                 bool
 	ids                                         []string
@@ -163,6 +164,14 @@ func (s *Server) plan(ctx context.Context, network, address string) *attempt {
 	}
 	return r
 }
+
+// useSystemExit is evaluated only after the connection origin is known. A
+// local public request follows the selected Tailscale exit node directly;
+// forwarded Tailnet traffic and protected targets keep their existing path.
+func (r *attempt) useSystemExit() bool {
+	return r.cfg.FollowExit && r.cfg.Mode == "auto" && !r.local && !r.from.tailnet &&
+		r.cfg == r.s.config.Load() && r.cfg.ExitActive != nil && r.cfg.ExitActive()
+}
 func (s *Server) self(ip netip.Addr, p string) bool {
 	return (ip.IsLoopback() || ip.IsUnspecified()) && s.listener != nil && p == strconv.Itoa(s.Port())
 }
@@ -172,14 +181,14 @@ func (r *attempt) report(ok bool, reason string) {
 		if r.from.tailnet {
 			source = "tailscale"
 		}
-		r.cfg.Report(Event{Source: source, Device: r.from.device, Network: r.network, Address: r.address, Node: r.node, OK: ok, Reason: reason, Duration: time.Since(r.timeStarted)})
+		r.cfg.Report(Event{Source: source, Device: r.from.device, Network: r.network, Address: r.address, Node: r.node, OK: ok, SystemExit: r.systemExit, Reason: reason, Duration: time.Since(r.timeStarted)})
 	}
 }
 func (r *attempt) dialDirect() net.Conn {
 	r.attempted = true
 	r.node = ""
 	r.timeStarted = time.Now()
-	if len(r.targets) == 0 && r.synthetic && r.cfg.RealDNS && r.cfg.Mode == "auto" && !r.local && !r.from.tailnet && r.cfg == r.s.config.Load() {
+	if len(r.targets) == 0 && r.synthetic && r.cfg.RealDNS && r.cfg.Mode == "auto" && !r.systemExit && !r.local && !r.from.tailnet && r.cfg == r.s.config.Load() {
 		host, port, _ := net.SplitHostPort(r.address)
 		// Reserve part of the original direct budget for the actual dial.
 		ctx, cancel := context.WithTimeout(r.parent, time.Until(r.deadline)*2/3)
@@ -223,14 +232,24 @@ func (r *attempt) next() net.Conn {
 		r.report(false, "出口不转发内网或管理目标")
 		return nil
 	}
+	if r.useSystemExit() {
+		r.systemExit, r.directOnly = true, true
+		r.cached, r.trial = false, false
+	}
 	if !r.attempted && (r.directOnly || r.cfg.Mode == "auto" && !r.cached && !r.trial) {
 		if c := r.dialDirect(); c != nil {
 			return c
 		}
 		if r.directOnly {
 			switch {
+			case r.systemExit && len(r.targets) == 0:
+				r.report(false, "Tailscale 出口未取得真实直连地址，未回退本机节点")
 			case r.dialed:
-				r.report(false, "直连失败")
+				if r.systemExit {
+					r.report(false, "Tailscale 出口直连失败，未回退本机节点")
+				} else {
+					r.report(false, "直连失败")
+				}
 			case len(r.targets) == 0:
 				r.report(false, "没有可用的直连地址，未拨号")
 			default:
@@ -280,7 +299,9 @@ func (r *attempt) next() net.Conn {
 func (r *attempt) success() {
 	switch {
 	case r.node == "":
-		if r.local {
+		if r.systemExit {
+			r.report(true, "使用 Tailscale 出口直连")
+		} else if r.local {
 			r.report(true, "内网或管理目标直连")
 		} else {
 			r.report(true, "直连成功")

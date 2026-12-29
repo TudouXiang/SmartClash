@@ -3,6 +3,7 @@ package feed
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -42,6 +43,7 @@ type Quota struct {
 
 const MaxBytes = 4 << 20
 const MaxNodes = 4096
+const automaticRefreshSeconds int64 = 21600
 
 var (
 	errAddress = errors.New("请使用公网 HTTPS 订阅地址，不支持本机、内网或保留地址")
@@ -146,11 +148,85 @@ func checkRedirect(req *http.Request, via []*http.Request) error {
 		return errAddress
 	}
 	req.Header.Del("Referer")
+	// A subscription validator belongs to the original URL. Go copies request
+	// headers on redirect, so remove them before the redirected request is sent.
+	req.Header.Del("If-None-Match")
+	req.Header.Del("If-Modified-Since")
 	return nil
 }
 
 func Fetch(ctx context.Context, rawURL, source string) ([]Node, Quota, error) {
-	return fetch(ctx, rawURL, source, subscriptionHTTP)
+	result, err := FetchConditional(ctx, rawURL, source, Conditional{})
+	return result.Nodes, result.Quota, err
+}
+
+// Conditional carries only a same-URL validator. Callers persist validators
+// separately from browser projections. A redirect never receives them.
+type Conditional struct {
+	URLHash, ETag, Modified string
+}
+
+// Result includes a bounded wait hint. Automatic refreshes never run more
+// often than the historical six-hour cadence. Validators stay on the host.
+type Result struct {
+	Nodes       []Node
+	Quota       Quota
+	NotModified bool
+	ETag        string
+	Modified    string
+	NextCheck   int64
+}
+
+func URLKey(raw string) string {
+	h := sha256.Sum256([]byte(raw))
+	return fmt.Sprintf("%x", h[:16])
+}
+
+func FetchConditional(ctx context.Context, rawURL, source string, prior Conditional) (Result, error) {
+	return fetchConditional(ctx, rawURL, source, prior, subscriptionHTTP, time.Now())
+}
+
+func validETag(s string) bool {
+	if !validHeaderValue(s, 256) {
+		return false
+	}
+	tag := strings.TrimPrefix(s, "W/")
+	return len(tag) >= 2 && tag[0] == '"' && tag[len(tag)-1] == '"' && !strings.ContainsAny(tag[1:len(tag)-1], `" `)
+}
+
+func validModified(s string) bool {
+	if !validHeaderValue(s, 64) {
+		return false
+	}
+	_, err := http.ParseTime(s)
+	return err == nil
+}
+
+func validHeaderValue(s string, limit int) bool {
+	if len(s) == 0 || len(s) > limit || strings.TrimSpace(s) != s {
+		return false
+	}
+	for i := range len(s) {
+		if s[i] < 0x20 || s[i] >= 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+func delaySeconds(value string, now time.Time) int64 {
+	value = strings.TrimSpace(value)
+	if len(value) == 0 || len(value) > 64 {
+		return 0
+	}
+	if t, err := http.ParseTime(value); err == nil {
+		return max(0, min(86400, t.Unix()-now.Unix()))
+	}
+	n, err := strconv.ParseInt(value, 10, 64)
+	if err != nil {
+		return 0
+	}
+	return max(0, min(86400, n))
 }
 
 // Providers sometimes return an HTML page containing an account-specific
@@ -174,45 +250,90 @@ func subscriptionStatus(resp *http.Response) error {
 }
 
 func fetch(ctx context.Context, rawURL, source string, transport http.RoundTripper) ([]Node, Quota, error) {
+	result, err := fetchConditional(ctx, rawURL, source, Conditional{}, transport, time.Now())
+	return result.Nodes, result.Quota, err
+}
+
+func fetchConditional(ctx context.Context, rawURL, source string, prior Conditional, transport http.RoundTripper, now time.Time) (Result, error) {
 	if ValidateURL(rawURL) != nil {
-		return nil, Quota{}, errAddress
+		return Result{}, errAddress
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
-		return nil, Quota{}, errAddress
+		return Result{}, errAddress
 	}
+	originalURL := req.URL.String()
 	req.Header.Set("User-Agent", "Clash.Meta/1.19 SmartClash")
-	client := http.Client{Transport: transport, Timeout: 20 * time.Second, CheckRedirect: checkRedirect}
+	key := URLKey(rawURL)
+	sentConditional := false
+	if prior.URLHash == key {
+		if validETag(prior.ETag) {
+			req.Header.Set("If-None-Match", prior.ETag)
+			sentConditional = true
+		}
+		if validModified(prior.Modified) {
+			req.Header.Set("If-Modified-Since", prior.Modified)
+			sentConditional = true
+		}
+	}
+	redirected := false
+	client := http.Client{Transport: transport, Timeout: 20 * time.Second, CheckRedirect: func(next *http.Request, via []*http.Request) error {
+		redirected = true
+		return checkRedirect(next, via)
+	}}
 	resp, err := client.Do(req)
 	if err != nil {
 		// url.Error embeds query credentials. Never send it to the UI or logs.
 		for _, reason := range []error{errAddress, errPrivate, errDNS, errFakeIP, errTLS, errConnect, errTimeout} {
 			if errors.Is(err, reason) {
-				return nil, Quota{}, reason
+				return Result{}, reason
 			}
 		}
 		if errors.Is(err, context.DeadlineExceeded) {
-			return nil, Quota{}, errTimeout
+			return Result{}, errTimeout
 		}
 		if ctx.Err() != nil {
-			return nil, Quota{}, ctx.Err()
+			return Result{}, ctx.Err()
 		}
-		return nil, Quota{}, errFetch
+		return Result{}, errFetch
 	}
-	defer resp.Body.Close()
+	if resp.Body != nil {
+		defer resp.Body.Close()
+	}
+	if resp.StatusCode == http.StatusNotModified {
+		// A validator is only meaningful for the original request, not a
+		// redirect target. Reject unsolicited 304s and changed origins too.
+		if redirected || !sentConditional || resp.Request == nil || resp.Request.URL == nil || resp.Request.URL.String() != originalURL {
+			return Result{}, errFetch
+		}
+		result := Result{NotModified: true, ETag: prior.ETag, Modified: prior.Modified, NextCheck: automaticRefreshSeconds}
+		if validETag(resp.Header.Get("ETag")) {
+			result.ETag = resp.Header.Get("ETag")
+		}
+		if modified := resp.Header.Get("Last-Modified"); validModified(modified) {
+			result.Modified = modified
+		}
+		if seconds := delaySeconds(resp.Header.Get("Retry-After"), now); seconds > 0 {
+			result.NextCheck = max(automaticRefreshSeconds, seconds)
+		}
+		return result, nil
+	}
+	if resp.Body == nil {
+		return Result{}, errFetch
+	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, Quota{}, subscriptionStatus(resp)
+		return Result{}, subscriptionStatus(resp)
 	}
 	if resp.ContentLength > MaxBytes {
-		return nil, Quota{}, errSize
+		return Result{}, errSize
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, MaxBytes+1))
 	if err != nil {
-		return nil, Quota{}, errFetch
+		return Result{}, errFetch
 	}
 	nodes, err := Parse(data, source)
 	if err != nil {
-		return nil, Quota{}, err
+		return Result{}, err
 	}
 	// Some providers include a complete account URL or access key in a
 	// decorative node label. Don't project a reflected token to the UI.
@@ -244,7 +365,19 @@ func fetch(ctx context.Context, rawURL, source string, transport http.RoundTripp
 			}
 		}
 	}
-	return nodes, parseQuota(resp.Header.Get("Subscription-Userinfo")), nil
+	result := Result{Nodes: nodes, Quota: parseQuota(resp.Header.Get("Subscription-Userinfo")), NextCheck: automaticRefreshSeconds}
+	// Only retain validators from the original resource. A CDN or mirror
+	// reached by redirect may use a different validator namespace, so sending
+	// its response validators back to the original URL could cause false 304s.
+	if !redirected && (resp.Request == nil || resp.Request.URL == nil || resp.Request.URL.String() == originalURL) {
+		if validETag(resp.Header.Get("ETag")) {
+			result.ETag = resp.Header.Get("ETag")
+		}
+		if modified := resp.Header.Get("Last-Modified"); validModified(modified) {
+			result.Modified = modified
+		}
+	}
+	return result, nil
 }
 
 func parseQuota(s string) Quota {

@@ -43,6 +43,7 @@ type Service struct {
 	nextRecovery  time.Time
 	refreshCursor int
 	cursor        int
+	exit          exitWatcher
 }
 
 func Open(dir string, port int) *Service {
@@ -58,7 +59,13 @@ func Open(dir string, port int) *Service {
 		s.broken = true
 	}
 	_, err = os.Stat(filepath.Join(dir, "previous.json"))
+	s.exit.onChange = func() {
+		if v := s.live.Load(); v != nil && v.gw != nil {
+			v.gw.Clear()
+		}
+	}
 	s.live.Store(&runtime{c: c, rt: newRouter(compile(c)), warning: warn, rollback: err == nil})
+	s.exit.configure(c.Preferences.FollowExit, c.Enabled && c.Preferences.Mode == "auto")
 	return s
 }
 func (s *Service) Run() {
@@ -74,6 +81,7 @@ func (s *Service) Run() {
 			s.live.Store(&v)
 		}
 	}
+	s.exit.tick(time.Now())
 	s.stop.Go(s.loop)
 }
 func (s *Service) Status() (bool, int) {
@@ -91,6 +99,7 @@ func (s *Service) Close() {
 		v.core.Close()
 	}
 	s.tx.Unlock()
+	s.exit.close()
 	s.stop.Wait()
 }
 
@@ -105,7 +114,7 @@ func load(path string) (config, error) {
 	}
 	return c, nil
 }
-func persist(path string, c config) error {
+func persist(path string, c any) error {
 	if os.MkdirAll(filepath.Dir(path), 0700) != nil {
 		return errors.New("无法创建数据目录")
 	}
@@ -166,7 +175,7 @@ func (s *Service) install(c config, save bool, reason string) error {
 			}
 		}
 		cfg = gateway.Config{Mode: pref.Mode, Timeout: time.Duration(pref.Timeout) * time.Millisecond, TTL: time.Duration(pref.TTL) * time.Minute, Candidates: n.rt.candidates, Report: n.rt.report,
-			RealDNS: pref.RealDNS,
+			RealDNS: pref.RealDNS, FollowExit: pref.FollowExit, ExitActive: s.exit.active,
 			Dial: func(ctx context.Context, network, id, address string) (net.Conn, error) {
 				if n.core == nil {
 					return nil, errors.New("内核未运行")
@@ -224,6 +233,7 @@ func (s *Service) install(c config, save bool, reason string) error {
 	}
 	s.live.Store(n)
 	s.capture.Unlock()
+	s.exit.configure(c.Preferences.FollowExit, c.Enabled && c.Preferences.Mode == "auto")
 	published = true
 	s.pending = nil
 	if old.gw != nil && old.gw != n.gw {
@@ -245,7 +255,14 @@ func (s *Service) dueSource(sources []Source, now int64) string {
 	for j := range sources {
 		i := (s.refreshCursor + j) % len(sources)
 		f := sources[i]
-		if !f.Disabled && f.URL != "" && now-f.Updated >= 21600 {
+		if f.Disabled || f.URL == "" {
+			continue
+		}
+		next := max(f.NextCheck, f.RetryAfter)
+		if next == 0 {
+			next = f.Updated + 21600
+		}
+		if now >= next {
 			s.refreshCursor = (i + 1) % len(sources)
 			return f.ID
 		}
@@ -260,6 +277,7 @@ func (s *Service) loop() {
 		case <-s.ctx.Done():
 			return
 		case now := <-t.C:
+			s.exit.tick(now)
 			if !s.tx.TryLock() {
 				continue
 			}

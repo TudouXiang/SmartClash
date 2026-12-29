@@ -29,6 +29,12 @@ const smartClashDesk = (() => {
       dots: 'M5 12h.1m6.9 0h.1m6.9 0h.1',
       arrow: 'M4 12h15m-6-6 6 6-6 6',
       search: 'M16 16l5 5M18 10a8 8 0 1 1-16 0 8 8 0 0 1 16 0',
+      phone: 'M7 2h10a2 2 0 0 1 2 2v16a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2Zm3 17h4',
+      desktop: 'M3 4h18v13H3ZM12 17v4M8 21h8',
+      paths: 'M5 17a2 2 0 1 0 .1 0M19 3a2 2 0 1 0 .1 0M7 19h10a3.5 3.5 0 0 0 0-7H7a3.5 3.5 0 0 1 0-7h10',
+      lock: 'M5 10h14v11H5ZM8 10V7a4 4 0 0 1 8 0v3M12 14v3',
+      globe: 'M2 12a10 10 0 1 0 20 0 10 10 0 1 0-20 0M2 12h20M12 2q-9 10 0 20 9-10 0-20',
+      download: 'M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5',
       rules: 'M5 4v16m0-12h10l3 3-3 3H5M9 4l3-2',
     }[k] +
     '"/></svg>'
@@ -75,6 +81,7 @@ const smartClashDesk = (() => {
     groups: ['节点组', 'route'],
     sources: ['机场订阅', 'subs'],
     rules: ['业务策略', 'rules'],
+    paths: ['访问路径', 'paths'],
     trace: ['线路诊断', 'trace'],
     settings: ['设置', 'sliders'],
   }
@@ -139,6 +146,8 @@ const smartClashDesk = (() => {
     ticket,
     editorCount,
     traceTarget,
+    pathTarget = 'github.com',
+    pathDevice = 'phone',
     logQuery,
     latest,
     logCursor = 0,
@@ -181,7 +190,8 @@ const smartClashDesk = (() => {
     logCursor = 0
     logEpoch = ''
     demo = dirty = busy = polling = false
-    traceTarget = 'github.com'
+    traceTarget = pathTarget = 'github.com'
+    pathDevice = 'phone'
     latest = 0
     root.onclick = click
     root.oninput = input
@@ -214,15 +224,15 @@ const smartClashDesk = (() => {
   function schedule() {
     clearTimeout(timer)
     if (root && !document.hidden)
-      timer = setTimeout(() => refresh(true), saving() ? (data?.testing ? 3000 : 15000) : data?.testing ? 900 : 1500)
+      timer = setTimeout(() => refresh(true), saving() || tab === 'paths' ? (data?.testing ? 3000 : 15000) : data?.testing ? 900 : 1500)
   }
   async function refresh(live = false) {
-    if (!root || polling || busy || demo || (saving() && document.hidden)) return
+    if (!root || polling || busy || demo || ((saving() || tab === 'paths') && document.hidden)) return
     const s = session,
       v = latest
-    const scope = tab === 'rules' ? 'settings' : tab
+    const scope = ['rules', 'paths'].includes(tab) ? 'settings' : tab
     const query = new URLSearchParams({ live: '1', since: data?.stamp || '' })
-    if (saving()) {
+    if (saving() || tab === 'paths') {
       query.set('scope', scope)
       query.set('delta', '1')
       if (scope === 'trace') {
@@ -255,7 +265,12 @@ const smartClashDesk = (() => {
         const changed = data.stamp !== next.stamp || !next.stamp
         const redrawNodes = !!d.samples || next.chosen?.node !== data.chosen?.node || next.pinned !== data.pinned
         const redrawGroups = !!d.members || next.chosen?.group !== data.chosen?.group
+        const routeChanged = data.exitRoute?.state !== next.exitRoute?.state
         data = next
+        if (routeChanged) {
+          showExit()
+          q('.sc-paths')?.refreshPath?.()
+        }
         if (changed && (dirty || q('dialog[open]'))) {
           data.stamp = ''
           return
@@ -286,7 +301,7 @@ const smartClashDesk = (() => {
     } finally {
       if (s === session) {
         polling = false
-        if (saving() && scope !== (tab === 'rules' ? 'settings' : tab)) refresh(true)
+        if (scope !== (['rules', 'paths'].includes(tab) ? 'settings' : tab)) refresh(true)
         else schedule()
       }
     }
@@ -390,6 +405,8 @@ const smartClashDesk = (() => {
     }
   }
   function statusLine() {
+    if (data.running && data.preferences.mode === 'auto' && data.preferences.followExit && data.exitRoute?.active)
+      return '<span class="sc-dot"></span><strong>跟随 Tailscale 出口</strong><small>本机公网连接跳过代理节点</small>'
     let n = nodes.get(data.chosen.node)
     return `<span class="sc-dot"></span><span>${data.running ? '默认策略' : '选线预览'}</span><strong>${modes[data.preferences.mode]}</strong>${data.preferences.mode !== 'direct' ? icon('arrow') + '<b>' + esc(n ? n.name : '暂无候选') + '</b>' : ''}<small>${esc(data.preferences.mode === 'direct' ? '不使用节点' : data.chosen.why)}</small>`
   }
@@ -400,12 +417,17 @@ const smartClashDesk = (() => {
  <div class="sc-runtime-warning sc-caution" ${data.warning ? '' : 'hidden'}>${esc(data.warning || '')}</div>
  <div class="sc-page"></div><dialog class="sc-modal"></dialog><div role="status" class="sc-toast" hidden></div>`
     updateHeader()
+    const bar = q('.sc-tabs'), current = bar.querySelector('.picked')
+    if (current && bar.scrollWidth > bar.clientWidth)
+      bar.scrollLeft = current.getBoundingClientRect().left - bar.getBoundingClientRect().left - (bar.clientWidth - current.offsetWidth) / 2
     const page = q('.sc-page')
     if (tab === 'groups') groupsPage(page)
     if (tab === 'sources') sourcePage(page)
     if (tab === 'rules') rulesPage(page)
     if (tab === 'trace') tracePage(page)
     if (tab === 'settings') settingsPage(page)
+    if (tab === 'paths') pathsPage(page)
+    showExit()
   }
   function landscape() {
     return `<svg class="sc-art" viewBox="0 0 600 290" fill="none" aria-hidden="true">
@@ -725,13 +747,219 @@ const smartClashDesk = (() => {
       picks()
     }
   }
+  function exitMessage() {
+    const route = data?.exitRoute
+    if (typeof data?.preferences?.followExit !== 'boolean') return '当前后台暂不支持出口协同'
+    if (!data.preferences.followExit) return '出口协同已关闭'
+    if (data.preferences.mode !== 'auto') return '仅在直连优先模式下跟随系统出口'
+    return route?.reason || '等待本机 Tailscale 状态'
+  }
+  function showExit() {
+    const status = q('#sc-exit-status')
+    if (!status) return
+    status.textContent = exitMessage()
+    status.classList.toggle('sc-following', !!data.exitRoute?.active && data.preferences.mode === 'auto')
+  }
+
+  // The preview is deliberately local. A typed hostname never becomes a
+  // browser fetch, a lookup or a query-string parameter in a server log.
+  function pathDomain(raw) {
+    const name = raw.trim().replace(/\.$/, '')
+    if (!name || !/^[\p{L}\p{M}\p{N}.-]+$/u.test(name)) return ''
+    try {
+      const host = new URL('https://' + name).hostname
+      if (host.length > 253 || /^\d+(\.\d+)*$/.test(host)) return ''
+      return host.split('.').every((s) => /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test(s)) ? host : ''
+    } catch {
+      return ''
+    }
+  }
+  async function pathsPage(el) {
+    const panel = document.createElement('div')
+    panel.className = 'sc-paths'
+    el.replaceChildren(panel)
+    panel.innerHTML = no('正在读取这台主机上的清单…')
+    let plan
+    try {
+      plan = await call(null, '?dnsPlan=1')
+      if (!plan.policy || !Array.isArray(plan.protected)) throw Error('请升级共享后台后再管理分流清单')
+    } catch (e) {
+      if (panel.isConnected) panel.innerHTML = no(e.message) + btn('reload', '重新读取', 'sync')
+      return
+    }
+    if (!panel.isConnected) return
+    panel.innerHTML = `<div class="sc-wide sc-section sc-path-title"><div><h3>访问路径预演</h3>
+      <small>只在浏览器内推演，不会访问目标。清单需部署到网关后生效。</small></div>
+      <span id="sc-exit-status"></span></div>
+      <form class="sc-path-tools">
+        <select aria-label="访问设备" name="device">${options({ phone: 'iPhone · 按需分流', desk: '电脑 · 本机代理', exit: '设备 · 已选出口' }, 'phone')} </select>
+        <label>${icon('search')}<input name="domain" aria-label="目标域名" autocomplete="off" autocapitalize="none" spellcheck="false" inputmode="url" maxlength="253" placeholder="输入域名，例如 github.com" value="github.com"></label>
+        <button class="sc-btn sc-main" type="submit">预演路径 ${icon('arrow')}</button>
+      </form>
+      <div class="sc-path-examples"><small>试一试</small>${['github.com', 'registry-1.docker.io', 'www.baidu.com', 'nas.ts.net'].map((host) => btn('example', host, '', '', attr(host))).join('')}</div>
+      <div id="sc-path-preview" role="status"></div>
+      <div class="sc-path-choices"></div>
+      <div class="sc-wide sc-path-title sc-section"><div><h3>网关清单 <span id="sc-path-count"></span></h3>
+      <small>包含所列域名及全部子域名。改动自动保存到本机草稿。</small></div>
+      <div class="sc-flex">${btn('path-read', '重新读取', 'sync')}${btn('path-export', '导出清单', 'download', 'sc-tint')}</div></div>
+      <div id="sc-path-error" class="sc-error" role="alert" hidden></div>
+      <div id="sc-path-list"></div>
+      <details class="sc-path-help"><summary>如何在网关试用</summary><p>导出后，用 Orbit 的 deploy/dns-split 工具校验清单，指定真实解析器和私域解析器，在网关回环端口试跑。确认虚拟地址能回到签发它的 Mihomo 实例，再接入试点设备。导出文件含你填写的域名，请妥善保管。</p></details>`
+    const find = (s) => panel.querySelector(s)
+    const form = find('form'), input = form.elements.domain, device = form.elements.device
+    input.value = pathTarget
+    device.value = pathDevice
+    const labels = { gatewayDomains: '交给网关', privateDomains: '私域保护' }
+    const suffix = (value, domain) => value === domain || value.endsWith('.' + domain)
+    const match = (name) => {
+      if (!name.includes('.') || plan.protected.some((s) => suffix(name, s))) return 'protected'
+      for (const k of Object.keys(labels)) if (plan.policy[k].some((s) => suffix(name, s))) return k
+      return ''
+    }
+    let pending = false
+    function preview() {
+      pathTarget = input.value
+      pathDevice = device.value
+      const name = pathDomain(input.value)
+      const box = find('#sc-path-preview'), choices = find('.sc-path-choices')
+      if (!name) {
+        box.innerHTML = no('请输入域名，不含网址前缀、端口、IP 或路径。')
+        choices.replaceChildren()
+        return
+      }
+      const kind = match(name)
+      const phone = device.value === 'phone', exit = device.value === 'exit'
+      const start = phone ? 'iPhone' : exit ? '已选出口的设备' : '电脑'
+      let via, end, hint
+      if (kind === 'protected' || kind === 'privateDomains') {
+        via = '私域策略'
+        end = '私域保护'
+        hint = !phone && !exit
+          ? '此清单仅保护网关 DNS。电脑使用本机代理时仍须配置系统私域解析，草稿不会改动本机策略。'
+          : '网关仅使用指定的私域解析器，未配置时拒绝请求。MagicDNS 由 Tailscale 管理。'
+      } else if (exit) {
+        via = 'Tailscale 出口'
+        end = '出口侧出网'
+        hint = '假设出口使用真实地址解析。具体线路由出口决定，更细的虚拟地址子网路由可能优先。'
+      } else if (!phone) {
+        if (data.preferences.mode === 'proxy') {
+          via = '本机 SmartClash'
+          end = '指定节点组'
+        } else if (data.preferences.mode === 'direct') {
+          via = '系统解析'
+          end = '按系统路由连接'
+        } else if (data.exitRoute?.active && data.preferences.followExit) {
+          via = '系统出口'
+          end = '跳过本机节点'
+        } else {
+          via = '直连优先'
+          end = '失败后尝试节点组'
+        }
+        const fallback = data.preferences.mode === 'auto' && !(data.exitRoute?.active && data.preferences.followExit)
+        if (fallback || data.preferences.mode === 'proxy') {
+          let rule
+          for (const r of data.rules) if (suffix(name, r.site) && (!rule || rule.site.length < r.site.length)) rule = r
+          const groups = rule ? rule.groups.map(groupName) : data.groups.map((g) => g.name)
+          hint = groups.length
+            ? (rule ? '匹配 ' + rule.site : '默认顺序') + ' · ' + groups.join(' → ') + '。节点可用性以实际连接为准。'
+            : '还没有节点组。' + (fallback ? '直连失败后暂时没有备用线路。' : '请先导入订阅并选择节点。')
+          if (!groups.length) end = fallback ? '暂无备用线路' : '暂无可用节点'
+        } else hint = via === '系统出口' ? '系统必须提供真实地址。只有虚拟地址时会报告失败，不会再次套用本机代理。' : '仅使用系统路由，本机不选择代理节点。'
+        if (!data.running) hint = '本机代理尚未运行，以下为启动后的预估。' + hint
+      } else if (kind === 'gatewayDomains') {
+        via = 'Mihomo DNS'
+        end = '网关选线'
+        hint = '网关签发虚拟地址时，手机需有通往同一实例的子网路由。实际出站由网关规则决定。'
+      } else {
+        via = '真实地址'
+        end = '手机直接连接'
+        hint = '手机获得真实地址后自行连接。直连失败时，网关无法替手机重试。'
+      }
+      const steps = [[start, '访问设备', phone ? 'phone' : 'desktop'], [via, '处理方式', 'route'], [end, '预计路径', 'globe']]
+      box.innerHTML = `<div class="sc-route-line">${steps.map(([title, sub, glyph]) => `<div><i>${icon(glyph, 21)}</i><span><small>${sub}</small><b>${esc(title)}</b></span></div>`).join('<em></em>')}</div><p><b>${esc(name)}</b> · ${esc(hint)}</p>`
+      const blocked = kind === 'protected'
+      const active = kind && !blocked && plan.policy[kind].find((d) => suffix(name, d))
+      choices.innerHTML = blocked ? '<small>内置保护域名，已排除网关分流</small>' : active ?
+        `<small>匹配 ${labels[kind]} · ${esc(active)}</small>${btn('path-remove', '移除规则', 'close', '', attr(active))}` :
+        `<small>将此域名加入清单</small>${btn('path-add', '交给网关', 'plus', 'sc-tint', attr('gatewayDomains'))}${btn('path-add', '私域保护', 'lock', '', attr('privateDomains'))}`
+    }
+    function list() {
+      const rows = Object.keys(labels).flatMap((key) => plan.policy[key].map((domain) =>
+        `<div class="sc-path-row">${btn('example', domain, '', '', attr(domain))}<span>${labels[key]}</span>${ib('path-remove', '移除 ' + domain, 'close', attr(domain))}</div>`))
+      find('#sc-path-count').textContent = rows.length + ' / 128'
+      find('#sc-path-list').innerHTML = rows.join('') || no('尚未添加域名。默认按真实地址解析，内置保护规则始终优先。')
+    }
+    const warn = (message = '') => {
+      const box = find('#sc-path-error')
+      box.textContent = message
+      box.hidden = !message
+    }
+    async function save(policy) {
+      pending = true
+      warn()
+      panel.setAttribute('aria-busy', 'true')
+      try {
+        const result = await call({ revision: plan.revision, policy }, '?dnsPlan=1')
+        if (!panel.isConnected) return
+        if (!result.policy) throw Error('无法确认保存结果，请重新读取')
+        plan = result
+        list()
+        preview()
+        toast('已保存至本机草稿')
+      } catch (e) {
+        if (panel.isConnected) {
+          warn(e.message)
+          find('#sc-path-error').scrollIntoView({ block: 'nearest' })
+        }
+      } finally {
+        pending = false
+        panel.removeAttribute('aria-busy')
+      }
+    }
+    form.onsubmit = (e) => { e.preventDefault(); preview() }
+    device.onchange = preview
+    input.oninput = () => {
+      warn()
+      preview()
+    }
+    panel.onclick = (e) => {
+      const b = e.target.closest('[data-sc]')
+      if (!b) return
+      e.stopPropagation()
+      if (pending) return
+      const { sc, id } = b.dataset
+      if (sc === 'example') {
+        input.value = id
+        preview()
+        input.focus()
+      } else if (sc === 'path-read') pathsPage(el)
+      else if (sc === 'path-export') {
+        const link = document.createElement('a')
+        link.href = URL.createObjectURL(new Blob([JSON.stringify(plan.policy, null, 2)], {type: 'application/json'}))
+        link.download = 'orbit-dns-policy.json'
+        link.click()
+        setTimeout(() => URL.revokeObjectURL(link.href), 1000)
+      } else if (sc === 'path-add') {
+        const name = pathDomain(input.value)
+        if (name && !match(name)) save({...plan.policy, [id]: [...plan.policy[id], name]})
+      } else if (sc === 'path-remove') {
+        const key = Object.keys(labels).find((k) => plan.policy[k].includes(id))
+        if (key) save({...plan.policy, [key]: plan.policy[key].filter((x) => x !== id)})
+      }
+    }
+    panel.refreshPath = preview
+    list()
+    preview()
+    showExit()
+  }
+
   function tracePage(p) {
     p.innerHTML = `<div class="sc-section"><h3>选线预演</h3><small>仅根据已保存的策略、缓存和测速判断，不访问输入的地址。实际结果还取决于 DNS 和直连状态。</small></div>
  <form id="sc-trace" class="sc-flex">${inp('host', traceTarget, 'required placeholder="域名或 IP"')}${number('port', 443, 1, 65535)}${select('transport', { tcp: 'TCP', udp: 'UDP' }, 'tcp')}<button class="sc-btn sc-main" type="submit">预演</button></form><div id="sc-answer"></div>
  <div class="sc-wide sc-section sc-log-tools"><h3>最近记录</h3>
  <div class="sc-find"><label>${icon('search')}<input type="search" id="sc-log-search" aria-label="搜索连接记录" placeholder="搜索设备、站点、协议、端口或节点" value="${esc(logQuery)}"></label></div>
  ${btn('clear', '清空记录与记忆')}</div>
- <small>耗时从本次建连开始，计至收到首个响应或失败。一次访问可能有多次尝试。</small>
+ <small>耗时从本次建连开始，计至收到首个响应或失败。一次访问可能有多次尝试。点击域名可预演访问路径。</small>
  <div id="sc-log"></div>`
     q('#sc-trace').onsubmit = async (e) => {
       e.preventDefault()
@@ -749,8 +977,8 @@ const smartClashDesk = (() => {
             }),
         )
         if (!box.isConnected) return
-        box.innerHTML = `<div class="sc-review"><b>${a.direct ? '仅直连' : a.cached ? '命中代理记忆' : data.preferences.mode === 'auto' ? '先直连，失败后尝试以下线路' : '使用以下代理'} · ${esc(a.choice.why)}</b><p>${
-          a.direct
+        box.innerHTML = `<div class="sc-review"><b>${a.exit ? '跟随 Tailscale 出口' : a.direct ? '仅直连' : a.cached ? '命中代理记忆' : data.preferences.mode === 'auto' ? '先直连，失败后尝试以下线路' : '使用以下代理'} · ${esc(a.choice.why)}</b><p>${
+          a.direct || a.exit
             ? ''
             : (a.ids || [])
                 .slice(0, 8)
@@ -787,7 +1015,7 @@ const smartClashDesk = (() => {
       const detail = [protocol, ms].filter(Boolean).join(' · ')
       rows.push(`<div class="sc-entry">
  <small class="sc-stamp"><time>${time}</time><span>${esc(detail)}</span></small>
- <div><b>${esc(site)}</b><small class="${e.ok ? '' : 'sc-warn'}">${esc(e.reason)}</small></div>
+ <div>${e.site && pathDomain(site) ? btn('log-path', site, '', 'sc-log-target', attr(site) + ' title="在访问路径中预演"') : '<b>' + esc(site) + '</b>'}<small class="${e.ok ? '' : 'sc-warn'}">${esc(e.reason)}</small></div>
  <div class="sc-path"><span>${esc(source)}</span><small>${esc(node)}</small></div>
 </div>`)
     }
@@ -805,6 +1033,9 @@ const smartClashDesk = (() => {
  ${row('直连超时', '毫秒，范围 300 至 15000', number('timeout', p.timeout, 300, 15000))}
  ${row('失败记忆', '分钟，到期后重新尝试直连', number('ttl', p.ttl, 1, 120))}
  ${toggle('sticky', '记住站点最近成功的节点 · 10 分钟', p.sticky)}
+ ${typeof p.followExit === 'boolean' ? `<div class="sc-section"><h3>Tailscale 出口</h3><small id="sc-exit-status"></small></div>
+ ${toggle('followExit', '直连优先时跟随已选的出口节点', p.followExit)}
+ <div class="sc-exit-note">检测到出口后，本机公网连接交给系统路由。系统仅返回虚拟地址时，此请求会失败。无法确认出口时沿用原策略。强制代理和其他设备的转发流量保持原设置。</div>` : ''}
  <div class="sc-section"><h3>线路检查</h3></div>
  ${row('探测地址', '各目标分开记录，切回可查看近期结果', select('target', targets, p.target))}
  ${row('自动检查间隔', '秒，仅在运行中分批检查，低带宽模式至少 300 秒', number('interval', p.interval, p.lowBandwidth ? 300 : 15, 3600))}
@@ -966,14 +1197,20 @@ const smartClashDesk = (() => {
       return refresh()
     }
     if (sc === 'close') return cancel()
+    if (sc === 'log-path') {
+      pathTarget = id
+      pathDevice = 'desk'
+      return q('.sc-tabs [data-id=paths]').click()
+    }
     if (sc === 'tab') {
       if (tab === id) return
       const go = () => {
         close()
+        const pathsChanged = tab === 'paths' || id === 'paths'
         tab = id
         dirty = false
         render()
-        if (saving()) refresh(true)
+        if (saving() || pathsChanged) refresh(true)
       }
       if (dirty) return ask('放弃未保存的设置？', '离开后将恢复原来的设置。', '放弃', go)
       return go()

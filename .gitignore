@@ -24,6 +24,7 @@ __pycache__/
 /profiles/
 /subscriptions/
 smart.json
+dns-plan.json
 previous.json
 instance.lock
 .smart-*

@@ -74,13 +74,15 @@ func (s *Service) snapshotView(light bool, since, scope, epoch, knownHealth stri
 	v := s.live.Load()
 	r := v.rt
 	out := map[string]any{"revision": v.c.Revision, "enabled": v.c.Enabled, "running": v.gw != nil && (v.core == nil || v.core.Alive()), "warning": v.warning, "testing": s.testing.Load(), "progress": s.progress.Load(), "total": s.total.Load(), "rollback": v.rollback}
+	exit, exitVersion := s.exit.statusAndVersion()
+	out["exitRoute"] = exit
 	r.mu.Lock()
 	now := time.Now().Unix()
 	healthStamp := r.epoch + "." + strconv.FormatUint(r.healthVersion, 36)
 	if delta || !light {
 		healthStamp += "." + strconv.FormatInt(r.expiry(now), 36)
 	}
-	stamp := v.c.Revision + "." + healthStamp + "." + strconv.FormatUint(r.updates, 36) + "." + strconv.Itoa(int(out["progress"].(int32))) + "." + strconv.FormatBool(out["testing"].(bool)) + "." + strconv.FormatBool(out["running"].(bool)) + "." + scope
+	stamp := v.c.Revision + "." + healthStamp + "." + strconv.FormatUint(r.updates, 36) + "." + strconv.FormatUint(exitVersion, 36) + "." + strconv.Itoa(int(out["progress"].(int32))) + "." + strconv.FormatBool(out["testing"].(bool)) + "." + strconv.FormatBool(out["running"].(bool)) + "." + scope
 	if !delta {
 		stamp += "." + strconv.FormatInt(now/15, 36)
 	}
@@ -170,6 +172,9 @@ func (s *Service) snapshotView(light bool, since, scope, epoch, knownHealth stri
 func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	if s.serveDNSPlan(w, r) {
+		return
+	}
 	if r.Method == http.MethodGet {
 		query := r.URL.Query()
 		light := query.Get("live") == "1"
@@ -191,12 +196,16 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			addr := net.JoinHostPort(host, strconv.Itoa(port))
 			d, ids := v.rt.choose(network, addr)
 			direct := gateway.Protected(addr) || v.c.Preferences.Mode == "direct"
-			cached := v.gw != nil && v.gw.Cached(network, addr)
-			if direct {
+			exit := v.c.Preferences.FollowExit && v.c.Preferences.Mode == "auto" && !direct && s.exit.active()
+			cached := !exit && !direct && v.gw != nil && v.gw.Cached(network, addr)
+			if exit {
+				ids = nil
+				d = decision{Why: "本机公网请求交给 Tailscale 出口"}
+			} else if direct {
 				ids = nil
 				d = decision{Why: "内网、管理目标或直连模式"}
 			}
-			_ = json.NewEncoder(w).Encode(map[string]any{"choice": d, "ids": ids, "cached": cached, "direct": direct})
+			_ = json.NewEncoder(w).Encode(map[string]any{"choice": d, "ids": ids, "cached": cached, "direct": direct, "exit": exit})
 			return
 		}
 		scope := query.Get("scope")
@@ -267,6 +276,14 @@ func (s *Service) edit(v *runtime, a command) error {
 		}
 		c = merge(c, s.pending.changes)
 		msg = "订阅与节点组已同步"
+		if s.pending.metadataOnly {
+			if err := s.saveRefreshConfig(v, c, s.pending.changes); err != nil {
+				return err
+			}
+			s.pending = nil
+			r.log(msg, true)
+			return nil
+		}
 	case "cancel":
 		if s.pending != nil && s.pending.key == a.Ticket {
 			s.pending = nil
