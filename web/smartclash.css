@@ -1071,8 +1071,8 @@
 .sc-path-title,.sc-path-choices,.sc-path-examples,.sc-path-title .sc-flex { flex-wrap: wrap }
 #sc-exit-status,.sc-path-title #sc-path-count { color: var(--dim); font-size: 12px; font-weight: 450 }
 #sc-exit-status.sc-following { color: var(--sc-mint) }
-.sc-path-tools { display: grid; grid-template-columns: minmax(152px, 20%) minmax(0, 1fr) auto; align-items: center; gap: 10px }
-.sc-path-tools label { position: relative; display: flex; align-items: center; color: var(--dim) }
+.sc-path-tools { padding: 0; display: grid; grid-template-columns: minmax(152px, 20%) minmax(0, 1fr) auto; align-items: center; gap: 10px }
+.sc-path-tools label { margin: 0; min-width: 0; position: relative; display: flex; align-items: center; color: var(--dim) }
 .sc-path-tools label svg { position: absolute; left: 13px }
 .sc-path-tools label input[name=domain] { padding-left: 38px !important; color: var(--fg) !important }
 .sc-path-tools button.sc-main { min-height: 40px }

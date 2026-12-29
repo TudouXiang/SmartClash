@@ -800,7 +800,7 @@ const smartClashDesk = (() => {
       <div id="sc-path-preview" role="status"></div>
       <div class="sc-path-choices"></div>
       <div class="sc-wide sc-path-title sc-section"><div><h3>网关清单 <span id="sc-path-count"></span></h3>
-      <small>包含所列域名及全部子域名。改动自动保存到本机草稿。</small></div>
+      <small>包含所列域名及全部子域名。改动自动保存到本机草稿。<span id="sc-saved" role="status"></span></small></div>
       <div class="sc-flex">${btn('path-read', '重新读取', 'sync')}${btn('path-export', '导出清单', 'download', 'sc-tint')}</div></div>
       <div id="sc-path-error" class="sc-error" role="alert" hidden></div>
       <div id="sc-path-list"></div>
@@ -896,6 +896,7 @@ const smartClashDesk = (() => {
     }
     async function save(policy) {
       pending = true
+      find('#sc-saved').textContent = ''
       warn()
       panel.setAttribute('aria-busy', 'true')
       try {
@@ -905,7 +906,7 @@ const smartClashDesk = (() => {
         plan = result
         list()
         preview()
-        toast('已保存至本机草稿')
+        find('#sc-saved').textContent = ' 已保存 ✓'
       } catch (e) {
         if (panel.isConnected) {
           warn(e.message)

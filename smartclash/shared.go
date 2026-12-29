@@ -24,6 +24,7 @@ type Shared struct {
 	port    int
 	mu      sync.RWMutex
 	owner   *Service
+	closed  bool
 	release func()
 	server  *http.Server
 	client  *http.Client
@@ -78,7 +79,7 @@ func Join(dir string, port int) *Shared {
 func (s *Shared) acquire() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.owner != nil {
+	if s.owner != nil || s.closed {
 		return
 	}
 	if s.dir == "" || os.MkdirAll(s.dir, 0700) != nil {
@@ -142,6 +143,7 @@ func (s *Shared) Close() {
 	<-s.done
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.closed = true
 	s.client.CloseIdleConnections()
 	if s.owner == nil {
 		return
@@ -194,15 +196,33 @@ func (s *Shared) Status() (bool, int) {
 	return result.Running, result.Port
 }
 func (s *Shared) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if s.serveOnce(w, r) {
+		return
+	}
+	// The owner can exit between two election ticks. Never replay a POST,
+	// even if the previous owner disappeared before sending its response.
+	if r.Method == http.MethodGet && r.Context().Err() == nil {
+		s.acquire()
+		if s.serveOnce(w, r) {
+			return
+		}
+	}
+	http.Error(w, "共享后台正在切换，请稍后重试", http.StatusServiceUnavailable)
+}
+
+func (s *Shared) serveOnce(w http.ResponseWriter, r *http.Request) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	if s.closed {
+		return false
+	}
 	if s.owner != nil {
 		s.owner.ServeHTTP(w, r)
-		return
+		return true
 	}
 	if r.Method != "GET" && r.Method != "POST" {
 		http.Error(w, "请求方法不支持", 405)
-		return
+		return true
 	}
 	var body io.Reader
 	if r.Method == "POST" {
@@ -210,12 +230,12 @@ func (s *Shared) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	res, e := s.forward(r.Context(), r.Method, "/api/smartclash", r.URL.RawQuery, body)
 	if e != nil {
-		http.Error(w, "共享后台正在切换，请稍后重试", 503)
-		return
+		return false
 	}
 	defer res.Body.Close()
 	w.Header().Set("Content-Type", res.Header.Get("Content-Type"))
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(res.StatusCode)
 	io.Copy(w, res.Body)
+	return true
 }
