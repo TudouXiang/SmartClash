@@ -36,6 +36,18 @@ type sampleView struct {
 	Failure string `json:"failure,omitempty"`
 }
 
+// Explicitly project only public fields. A feed.Node also contains credentials.
+type nodeView struct {
+	ID     string  `json:"id"`
+	Name   string  `json:"name"`
+	Source string  `json:"source"`
+	Region string  `json:"region"`
+	City   string  `json:"city"`
+	Type   string  `json:"type"`
+	UDP    bool    `json:"udp"`
+	Rate   float64 `json:"rate"`
+}
+
 func failureLabel(reason string) string {
 	switch reason {
 	case "timeout":
@@ -60,7 +72,50 @@ func failureLabel(reason string) string {
 func (s *Service) view(light bool) any { return s.snapshot(light, "") }
 
 func (s *Service) snapshot(light bool, since string) any {
-	return s.snapshotView(light, since, "all", "", "", 0, false)
+	return s.snapshotView(viewRequest{light: light, since: since, scope: "all"})
+}
+
+type viewRequest struct {
+	light, delta, patch                        bool
+	since, scope, epoch, knownHealth, revision string
+	after                                      uint64
+}
+
+func publicSample(h health) sampleView {
+	v := sampleView{health: h}
+	if h.Fails > 0 {
+		v.Failure = failureLabel(h.Reason)
+	}
+	return v
+}
+
+// A full replacement is mandatory on a new owner, edited plan, malformed
+// cursor or journal overrun. Expiry and pin changes can have no sample data.
+func (r *router) sampleChanges(stamp string) (map[string]sampleView, bool) {
+	epoch, rest, ok := strings.Cut(stamp, ".")
+	if !ok || epoch != r.epoch {
+		return nil, false
+	}
+	version, deadline, ok := strings.Cut(rest, ".")
+	if !ok {
+		return nil, false
+	}
+	if _, err := strconv.ParseInt(deadline, 36, 64); err != nil {
+		return nil, false
+	}
+	since, err := strconv.ParseUint(version, 36, 64)
+	if err != nil || since < r.healthFloor || since > r.healthVersion || r.healthVersion-since > uint64(len(r.changedNodes)) {
+		return nil, false
+	}
+	changes := make(map[string]sampleView)
+	for since < r.healthVersion {
+		since++
+		id := r.changedNodes[since%uint64(len(r.changedNodes))]
+		if id != "" {
+			changes[id] = publicSample(r.samples[id])
+		}
+	}
+	return changes, true
 }
 
 // snapshotView keeps the original unfiltered response for existing clients.
@@ -68,29 +123,53 @@ func (s *Service) snapshot(light bool, since string) any {
 // previously received samples while idle, and append log entries after a
 // sequence number. The server must do this before JSON serialisation: gzip
 // alone still requires sending and reconstructing the same large object.
-func (s *Service) snapshotView(light bool, since, scope, epoch, knownHealth string, after uint64, delta bool) any {
+func (s *Service) snapshotView(req viewRequest) any {
+	light, delta, scope := req.light, req.delta, req.scope
+	since, epoch, knownHealth, after := req.since, req.epoch, req.knownHealth, req.after
+	// The desktop displays core availability even while idle. PATH discovery
+	// has its own one-minute cache and must run outside the router mutex.
+	desktop := scope == "desktop"
+	core := desktop && runner.Binary() != ""
 	s.capture.RLock()
 	defer s.capture.RUnlock()
 	v := s.live.Load()
 	r := v.rt
-	out := map[string]any{"revision": v.c.Revision, "enabled": v.c.Enabled, "running": v.gw != nil && (v.core == nil || v.core.Alive()), "warning": v.warning, "testing": s.testing.Load(), "progress": s.progress.Load(), "total": s.total.Load(), "rollback": v.rollback}
+	running := v.gw != nil && (v.core == nil || v.core.Alive())
+	testing, progress, total := s.testing.Load(), s.progress.Load(), s.total.Load()
 	exit, exitVersion := s.exit.statusAndVersion()
-	out["exitRoute"] = exit
 	r.mu.Lock()
+	// A stale configuration needs one complete snapshot, not a discarded
+	// health response followed by another round trip to the same owner.
+	if light && delta && req.revision != "" && (req.revision != v.c.Revision || desktop && epoch != r.epoch) {
+		light, delta, scope, since = false, false, "all", ""
+	}
 	now := time.Now().Unix()
 	healthStamp := r.epoch + "." + strconv.FormatUint(r.healthVersion, 36)
 	if delta || !light {
 		healthStamp += "." + strconv.FormatInt(r.expiry(now), 36)
 	}
-	stamp := v.c.Revision + "." + healthStamp + "." + strconv.FormatUint(r.updates, 36) + "." + strconv.FormatUint(exitVersion, 36) + "." + strconv.Itoa(int(out["progress"].(int32))) + "." + strconv.FormatBool(out["testing"].(bool)) + "." + strconv.FormatBool(out["running"].(bool)) + "." + scope
+	stamp := v.c.Revision + "." + healthStamp + "." + strconv.FormatUint(r.updates, 36) + "." + strconv.FormatUint(exitVersion, 36) + "." + strconv.Itoa(int(progress)) + "." + strconv.Itoa(int(total)) + "." + strconv.FormatBool(testing) + "." + strconv.FormatBool(running) + "." + scope
+	if desktop && light {
+		stamp += "." + strconv.FormatBool(core)
+	}
 	if !delta {
 		stamp += "." + strconv.FormatInt(now/15, 36)
 	}
-	if since != "" && since == stamp && (epoch == "" || epoch == r.epoch) {
+	healthMatches := !req.patch || (scope != "groups" && scope != "desktop") || knownHealth == healthStamp
+	if since != "" && since == stamp && healthMatches && (epoch == "" || epoch == r.epoch) {
 		r.mu.Unlock()
-		return map[string]any{"unchanged": true}
+		return struct {
+			Unchanged bool `json:"unchanged"`
+		}{true}
 	}
-	out["stamp"] = stamp
+	out := map[string]any{
+		"revision": v.c.Revision, "enabled": v.c.Enabled, "running": running,
+		"warning": v.warning, "testing": testing, "progress": progress, "total": total,
+		"rollback": v.rollback, "exitRoute": exit, "stamp": stamp,
+	}
+	if desktop {
+		out["core"] = core
+	}
 	chosen, _ := r.chooseLocked("tcp", "", now)
 	out["chosen"] = chosen
 	if r.pinned.until > now {
@@ -100,10 +179,13 @@ func (s *Service) snapshotView(light bool, since, scope, epoch, knownHealth stri
 	out["direct"] = r.direct
 	out["proxied"] = r.proxied
 	out["failed"] = r.failed
-	if scope == "trace" || scope == "all" {
+	if scope == "trace" || scope == "all" || scope == "desktop" {
 		// A reset or restart invalidates even an in-range cursor. After ring eviction
 		// replace the client's log instead of joining two disconnected histories.
 		events := r.events
+		if delta {
+			out["eventsCount"] = len(events)
+		}
 		appendOnly := delta && (epoch == "" || epoch == r.epoch) && after <= r.updates && (len(events) == 0 || after >= events[0].Seq-1)
 		next := uint64(0)
 		if appendOnly {
@@ -120,29 +202,26 @@ func (s *Service) snapshotView(light bool, since, scope, epoch, knownHealth stri
 	}
 	// Connection events update counters frequently. Reuse the full health history
 	// in the browser until a probe, manual action or timeout changes it.
-	if scope == "all" || scope == "groups" && (!delta || knownHealth != healthStamp) {
+	if scope == "all" || (scope == "groups" || scope == "desktop") && (!delta || knownHealth != healthStamp) {
 		out["healthStamp"] = healthStamp
-		if !light || scope == "groups" && knownHealth == "" {
+		if !light || scope != "all" && knownHealth == "" {
 			out["members"] = r.plan.members
 		}
-		samples := make(map[string]sampleView, len(r.samples))
-		for k, h := range r.samples {
-			v := sampleView{health: h}
-			if h.Fails > 0 {
-				v.Failure = failureLabel(h.Reason)
+		if light && delta && req.patch && scope != "all" {
+			if changes, ok := r.sampleChanges(knownHealth); ok {
+				out["sampleChanges"] = changes
 			}
-			samples[k] = v
 		}
-		out["samples"] = samples
-		good := map[string]int{}
-		for _, g := range r.plan.groups {
-			n := 0
-			for _, row := range r.ranks(g, false, now) {
-				if row.fresh && row.cost < 10000 {
-					n++
-				}
+		if out["sampleChanges"] == nil {
+			samples := make(map[string]sampleView, len(r.samples))
+			for k, h := range r.samples {
+				samples[k] = publicSample(h)
 			}
-			good[g.ID] = n
+			out["samples"] = samples
+		}
+		good := make(map[string]int, len(r.plan.groups))
+		for _, g := range r.plan.groups {
+			good[g.ID] = r.ranking(g, false, now).good
 		}
 		out["good"] = good
 	}
@@ -151,9 +230,9 @@ func (s *Service) snapshotView(light bool, since, scope, epoch, knownHealth stri
 	if !light || !delta && scope == "sources" {
 		sources := make([]any, 0, len(v.c.Sources))
 		for _, f := range v.c.Sources {
-			nodes := make([]any, 0, len(f.Nodes))
+			nodes := make([]nodeView, 0, len(f.Nodes))
 			for _, n := range f.Nodes {
-				nodes = append(nodes, map[string]any{"id": n.ID, "name": n.Name, "source": n.Source, "region": n.Region, "city": n.City, "type": n.Type, "udp": n.UDP, "rate": n.Rate})
+				nodes = append(nodes, nodeView{ID: n.ID, Name: n.Name, Source: n.Source, Region: n.Region, City: n.City, Type: n.Type, UDP: n.UDP, Rate: n.Rate})
 			}
 			sources = append(sources, map[string]any{"id": f.ID, "name": f.Name, "remote": f.URL != "", "updated": f.Updated, "disabled": f.Disabled, "quota": f.Quota, "nodes": nodes})
 		}
@@ -209,7 +288,7 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		scope := query.Get("scope")
-		if scope != "groups" && scope != "trace" && scope != "settings" && scope != "sources" {
+		if scope != "groups" && scope != "trace" && scope != "settings" && scope != "sources" && scope != "desktop" {
 			scope = "all"
 		}
 		delta := query.Get("delta") == "1"
@@ -222,7 +301,10 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			after = parsed
 		}
-		_ = json.NewEncoder(w).Encode(s.snapshotView(light, query.Get("since"), scope, query.Get("epoch"), query.Get("health"), after, delta))
+		_ = json.NewEncoder(w).Encode(s.snapshotView(viewRequest{
+			light: light, scope: scope, delta: delta, patch: query.Get("patch") == "1", revision: query.Get("revision"),
+			since: query.Get("since"), epoch: query.Get("epoch"), knownHealth: query.Get("health"), after: after,
+		}))
 		return
 	}
 	if r.Method != http.MethodPost {
@@ -350,14 +432,15 @@ func (s *Service) edit(v *runtime, a command) error {
 		}
 		until := time.Now().Unix() + int64(a.Minutes)*60
 		r.updates++
-		r.healthVersion++
 		if a.Op == "pin" {
+			r.noteHealthChange("")
 			r.pinned = memory{a.ID, until}
 		} else {
+			r.noteHealthChange(a.ID)
 			h := r.samples[a.ID]
 			h.Avoid = until
 			r.samples[a.ID] = h
-			clear(r.cache)
+			r.invalidateNode(a.ID)
 		}
 		return nil
 	case "clear":

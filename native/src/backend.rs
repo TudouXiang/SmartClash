@@ -48,7 +48,7 @@ impl Backend {
             thread::spawn(move || {
                 let mut host = Host::new(port);
                 let mut next = Instant::now();
-                let mut stamp = String::new();
+                let mut cursor = Cursor::default();
                 let mut writing = false;
                 let mut previous_error = None;
                 let notify = |message| {
@@ -94,11 +94,11 @@ impl Backend {
                                 writing = false;
                                 if message.result.is_err() {
                                     // Never replay a mutation, even if its response was lost.
-                                    stamp.clear();
+                                    cursor = Cursor::default();
                                     next = Instant::now();
                                 } else if message.op != "preview" {
                                     if let Ok(value) = &message.result {
-                                        stamp = snapshot_stamp(value);
+                                        cursor.observe(value);
                                     }
                                 }
                                 notify(message);
@@ -107,9 +107,9 @@ impl Backend {
                         };
 
                     if manual {
-                        stamp.clear();
+                        cursor = Cursor::default();
                     }
-                    let result = host.snapshot(&stamp, &closing);
+                    let result = host.snapshot(&cursor, &closing);
                     next = Instant::now() + PERIOD;
                     match &result {
                         Ok(value) => {
@@ -117,10 +117,10 @@ impl Backend {
                             if value["unchanged"] == true {
                                 continue;
                             }
-                            stamp = snapshot_stamp(value);
+                            cursor.observe(value);
                         }
                         Err(reason) => {
-                            stamp.clear();
+                            cursor = Cursor::default();
                             if !manual && previous_error.as_ref() == Some(reason) {
                                 continue;
                             }
@@ -165,8 +165,67 @@ impl Drop for Backend {
     }
 }
 
-fn snapshot_stamp(value: &Value) -> String {
-    value["stamp"].as_str().unwrap_or_default().to_owned()
+// Hold only the continuation tokens on the worker. The UI owns the one
+// copy of the potentially large source list, health map and event history.
+#[derive(Default)]
+struct Cursor {
+    stamp: String,
+    revision: String,
+    health: String,
+    epoch: String,
+    after: u64,
+}
+
+impl Cursor {
+    fn observe(&mut self, value: &Value) {
+        self.stamp = value["stamp"].as_str().unwrap_or_default().into();
+        self.revision = value["revision"].as_str().unwrap_or_default().into();
+        self.epoch = value["eventsEpoch"].as_str().unwrap_or_default().into();
+        self.after = value["eventsNext"].as_u64().unwrap_or_default();
+        if value["sources"].is_array() || value["healthStamp"].is_string() {
+            self.health = value["healthStamp"].as_str().unwrap_or_default().into();
+        }
+    }
+
+    fn incremental(&self) -> bool {
+        !self.stamp.is_empty()
+            && !self.revision.is_empty()
+            && !self.epoch.is_empty()
+            && !self.health.is_empty()
+    }
+}
+
+// The worker sends replies in order. Merge without cloning the existing tree.
+pub fn apply_snapshot(current: &mut Value, mut next: Value) {
+    if next["sources"].is_array() || !current.is_object() {
+        *current = next;
+        return;
+    }
+    if let Some(Value::Object(changes)) =
+        next.as_object_mut().and_then(|v| v.remove("sampleChanges"))
+    {
+        if let Some(samples) = current["samples"].as_object_mut() {
+            samples.extend(changes);
+        }
+    }
+    if next["eventsDelta"] == true {
+        let next_count = next["eventsCount"].as_u64().unwrap_or(160) as usize;
+        let mut events = current["events"].take();
+        if let (Some(old), Some(new)) = (events.as_array_mut(), next["events"].as_array_mut()) {
+            old.append(new);
+            let keep = next_count.min(160);
+            old.drain(..old.len().saturating_sub(keep));
+        }
+        if events.is_array() {
+            next["events"] = events;
+        }
+    }
+    if let (Some(dst), Value::Object(fields)) = (current.as_object_mut(), next) {
+        // Optional fields are absent once a temporary pin expires.
+        dst.remove("pinned");
+        dst.remove("until");
+        dst.extend(fields);
+    }
 }
 
 #[derive(Clone)]
@@ -218,10 +277,21 @@ impl Client {
         Err("本机端口已被其他程序占用，请更换 SMARTCLASH_PORT".into())
     }
 
-    fn get(&self, stamp: &str) -> Result<Value, String> {
+    fn get(&self, cursor: &Cursor) -> Result<Value, String> {
         let mut request = self.agent.get(&self.api).set("X-Orbit", "1");
-        if !stamp.is_empty() {
-            request = request.query("since", stamp);
+        if !cursor.stamp.is_empty() {
+            request = request.query("since", &cursor.stamp);
+        }
+        if cursor.incremental() {
+            request = request
+                .query("live", "1")
+                .query("scope", "desktop")
+                .query("patch", "1")
+                .query("revision", &cursor.revision)
+                .query("delta", "1")
+                .query("health", &cursor.health)
+                .query("epoch", &cursor.epoch)
+                .query("after", &cursor.after.to_string());
         }
         decode(request.call())
     }
@@ -352,7 +422,7 @@ impl Host {
         }
     }
 
-    fn snapshot(&mut self, stamp: &str, stop: &AtomicBool) -> Result<Value, String> {
+    fn snapshot(&mut self, cursor: &Cursor, stop: &AtomicBool) -> Result<Value, String> {
         self.reap();
         let reconnecting = !self.online;
         if reconnecting {
@@ -379,7 +449,20 @@ impl Host {
             }
             self.online = true;
         }
-        let data = self.client.get(if reconnecting { "" } else { stamp });
+        let empty = Cursor::default();
+        let cursor = if reconnecting { &empty } else { cursor };
+        let mut data = self.client.get(cursor);
+        // Changes from a second front end or a replaced background process
+        // invalidate the local source index. Fetch a complete snapshot once.
+        if let Ok(value) = &data {
+            if cursor.incremental()
+                && value["unchanged"] != true
+                && !value["sources"].is_array()
+                && (value["revision"] != cursor.revision || value["eventsEpoch"] != cursor.epoch)
+            {
+                data = self.client.get(&empty);
+            }
+        }
         if data.is_err() {
             self.online = false;
         }
@@ -438,6 +521,47 @@ mod tests {
     }
 
     #[test]
+    fn desktop_deltas_keep_static_data_and_replace_expired_state() {
+        use serde_json::json;
+        let mut full = json!({"revision":"r", "stamp":"s", "healthStamp":"health", "eventsEpoch":"e",
+            "eventsNext":160,"sources":[{"id":"s"}],"samples":{"n":{"ms":44}},"until":23,"pinned":"n",
+            "events":(1..=160).collect::<Vec<_>>()});
+        let mut cursor = Cursor::default();
+        cursor.observe(&full);
+        assert!(cursor.incremental());
+        let patch = json!({"revision":"r","stamp":"next","eventsEpoch":"e","eventsNext":161,"eventsDelta":true,"events":[161]});
+        cursor.observe(&patch);
+        assert_eq!(cursor.after, 161);
+        assert_eq!(cursor.health, "health");
+        apply_snapshot(&mut full, patch);
+        assert_eq!(full["events"][0], 2);
+        assert_eq!(full["events"][159], 161);
+        assert_eq!(full["samples"]["n"]["ms"], 44);
+        apply_snapshot(&mut full, json!({"sampleChanges":{"other":{"ms":61}}}));
+        assert_eq!(full["samples"]["n"]["ms"], 44);
+        assert_eq!(full["samples"]["other"]["ms"], 61);
+        assert!(full.get("sampleChanges").is_none());
+        assert!(full.get("pinned").is_none() && full.get("until").is_none());
+        apply_snapshot(
+            &mut full,
+            json!({"eventsDelta":true,"events":null,"samples":{}}),
+        );
+        assert_eq!(full["events"][159], 161);
+        assert_eq!(full["samples"], json!({}));
+        apply_snapshot(&mut full, json!({"eventsReset":true,"events":null}));
+        assert!(full["events"].is_null());
+        apply_snapshot(&mut full, json!({"eventsReset":true,"events":[1,2,3]}));
+        apply_snapshot(
+            &mut full,
+            json!({"eventsDelta":true,"eventsCount":2,"events":[4]}),
+        );
+        assert_eq!(full["events"], json!([3, 4]));
+        assert_eq!(full["sources"][0]["id"], "s");
+        apply_snapshot(&mut full, json!({"revision":"s","sources":[]}));
+        assert!(full.get("samples").is_none());
+    }
+
+    #[test]
     fn attached_host_and_preview_are_independent() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -451,7 +575,9 @@ mod tests {
                 ),
                 ("GET /ready", "smartclash-v1"),
                 ("POST /api/smartclash", r#"{"ticket":"preview-only"}"#),
-                ("GET /api/smartclash", r#"{"stamp":"version.2"}"#),
+                ("GET /api/smartclash", r#"{"stamp":"version.2","revision":"r","eventsEpoch":"e","healthStamp":"h","eventsNext":15}"#),
+                ("GET /api/smartclash?since=version.2&live=1&scope=desktop&patch=1&revision=r&delta=1&health=h&epoch=e&after=15", r#"{"revision":"new","eventsEpoch":"e"}"#),
+                ("GET /api/smartclash", r#"{"stamp":"version.3","revision":"new","sources":[]}"#),
                 ("GET /ready", "smartclash-v1"),
             ] {
                 let (mut stream, _) = listener.accept().unwrap();
@@ -490,14 +616,21 @@ mod tests {
         });
         let stop = AtomicBool::new(false);
         let mut host = Host::new(port);
-        let initial = host.snapshot("", &stop).unwrap();
+        let initial = host.snapshot(&Cursor::default(), &stop).unwrap();
         assert!(host.child.is_none());
-        let unchanged = host.snapshot(&snapshot_stamp(&initial), &stop).unwrap();
+        let mut cursor = Cursor::default();
+        cursor.observe(&initial);
+        let unchanged = host.snapshot(&cursor, &stop).unwrap();
         assert_eq!(unchanged["unchanged"], true);
         let body = serde_json::json!({"op":"preview","revision":"version"});
         let preview = host.client.post(body, &stop).unwrap();
         assert_eq!(preview["ticket"], "preview-only");
-        assert_eq!(host.snapshot("", &stop).unwrap()["stamp"], "version.2");
+        let second = host.snapshot(&Cursor::default(), &stop).unwrap();
+        assert_eq!(second["stamp"], "version.2");
+        cursor.observe(&second);
+        let replacement = host.snapshot(&cursor, &stop).unwrap();
+        assert_eq!(replacement["stamp"], "version.3");
+        assert!(replacement["sources"].is_array());
         drop(host);
         assert!(Client::new(port).available().unwrap());
         server.join().unwrap();

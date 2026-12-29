@@ -54,6 +54,12 @@ def exercise(browser):
     trace = dict(revision="v", stamp="v.2", eventsDelta=True, eventsEpoch="original", eventsNext=2,
                  events=[dict(seq=2, at=1700000001, site="local.example", ok=True, reason="新增记录")])
 
+    node_update = dict(revision="v", stamp="v.groups.1", direct=1, proxied=1, failed=0)
+
+    pending = []
+    external_edit = False
+    submitted = []
+
     def respond(route):
         url = urlsplit(route.request.url)
         query = parse_qs(url.query)
@@ -63,17 +69,23 @@ def exercise(browser):
             requests.append(query)
             if route.request.method == "POST":
                 body = route.request.post_data_json
+                submitted.append(body["revision"])
                 full["preferences"] = body["preferences"]
                 return route.fulfill(json=full)
             if not query:
+                if external_edit:
+                    pending.append(route)
+                    return
                 return route.fulfill(json=full)
             if query.get("dnsPlan") == ["1"]:
                 return route.fulfill(json=dict(revision="initial", protected=["ts.net"],
                     policy=dict(version=1, gatewayDomains=[], privateDomains=[])))
+            if query.get("scope") == ["groups"] and node_update:
+                return route.fulfill(json=node_update)
             if query.get("scope") == ["trace"]:
                 return route.fulfill(json=trace)
             if query.get("scope") == ["settings"]:
-                return route.fulfill(json={"revision": "v", "stamp": "v.1", "preferences": full["preferences"],
+                return route.fulfill(json={"revision": "v2" if external_edit else "v", "stamp": "v.1", "preferences": full["preferences"],
                                            "exitRoute": full["exitRoute"]})
             return route.fulfill(json=full)
         file = url.path.lstrip("/") or "index.html"
@@ -84,6 +96,28 @@ def exercise(browser):
     page.route("**/*", respond)
     page.goto("http://localhost/")
     expect(page.locator(".sc-lat")).to_have_count(1)
+    # Ordinary polling must stay incremental, including while a dialog is open.
+    page.evaluate("window.beforeRow = document.querySelector('.sc-node')")
+    page.evaluate("smartClashDesk.refresh(true)")
+    assert requests[-1]["health"] == ["health-1"] and requests[-1]["patch"] == ["1"]
+    assert requests[-1]["scope"] == ["groups"] and requests[-1]["delta"] == ["1"]
+    expect(page.locator(".sc-meter b").first).to_have_text("1")
+    assert page.evaluate("beforeRow === document.querySelector('.sc-node')")
+    page.locator('.sc-node > button').first.click()
+    node_update.update(stamp="v.groups.2", healthStamp="health-2",
+                       sampleChanges={"n": dict(ms=76, at=int(time.time()), history=[42, 76])})
+    page.evaluate("smartClashDesk.refresh(true)")
+    assert requests[-1]["scope"] == ["settings"] and "health" not in requests[-1]
+    assert "revision" not in requests[-1] and "after" not in requests[-1]
+    expect(page.locator('.sc-lat')).to_have_text('42 ms')
+    page.keyboard.press("Escape")
+    page.evaluate("smartClashDesk.refresh(true)")
+    assert requests[-1]["health"] == ["health-1"]
+    expect(page.locator('.sc-lat')).to_have_text('76 ms')
+    expect(page.locator('.sc-bars i')).to_have_count(2)
+    page.evaluate("smartClashDesk.refresh(true)")
+    assert requests[-1]["health"] == ["health-2"]
+    node_update.clear()
     page.get_by_role("button", name="设置").click()
     low = page.locator('input[name="lowBandwidth"]')
     real = page.locator('input[name="realDNS"]')
@@ -114,10 +148,18 @@ def exercise(browser):
     expect(page.locator(".sc-entry").first).to_contain_text("新增记录")
     assert requests[-1]["after"] == ["1"] and requests[-1]["epoch"] == ["original"]
     assert requests[-1]["delta"] == ["1"]
+    page.evaluate("window.oldEntry = document.querySelector('.sc-entry')")
+    trace.update(stamp="v.2.1", eventsNext=3, direct=2, events=[dict(
+        seq=3, at=1700000002, site="next.example", ok=True, reason="再来一条")])
+    page.evaluate("smartClashDesk.refresh(true)")
+    assert requests[-1]["after"] == ["2"]
+    expect(page.locator(".sc-entry")).to_have_count(3)
+    expect(page.locator(".sc-entry").first).to_contain_text("再来一条")
+    assert page.evaluate("document.querySelectorAll('.sc-entry')[1] === oldEntry")
     trace.update(stamp="v.3", events=None, eventsDelta=False, eventsReset=True,
                  eventsNext=0, eventsEpoch="restarted")
     page.evaluate("smartClashDesk.refresh(true)")
-    assert requests[-1]["after"] == ["2"]
+    assert requests[-1]["after"] == ["3"]
     expect(page.locator(".sc-entry")).to_have_count(0)
     page.evaluate("smartClashDesk.refresh(true)")
     assert requests[-1]["after"] == ["0"] and requests[-1]["epoch"] == ["restarted"]
@@ -137,6 +179,27 @@ def exercise(browser):
         expect(page.locator('[name=domain]')).to_have_value('work.example.org')
         assert requests[-1]['scope'] == ['settings'] and requests[-1]['delta'] == ['1']
     assert sum('dnsPlan' in query for query in requests) == 1
+    # A legacy server may need a second GET to return the full config.
+    # Start editing during that GET and check that the stale form keeps its
+    # own revision so a real server can reject the conflicting write.
+    with page.expect_response(lambda r: "scope=settings" in r.url):
+        page.locator('.sc-tabs [data-id="settings"]').click()
+    external_edit = True
+    page.evaluate("() => { window.inflight = smartClashDesk.refresh(true) }")
+    for _ in range(80):
+        if pending:
+            break
+        page.wait_for_timeout(25)
+    assert pending, "missing legacy fallback GET"
+    interval.fill("601")
+    external_edit = False
+    pending.pop().fulfill(json={**full, "revision": "v2", "stamp": "v2.1"})
+    page.evaluate("window.inflight")
+    expect(interval).to_have_value("601")
+    expect(page.locator(".sc-toast")).to_contain_text("其他窗口")
+    page.get_by_role("button", name="保存设置").click()
+    expect(page.locator(".sc-toast")).to_have_text("设置已保存")
+    assert submitted[-1] == "v"
     page.close()
 
 

@@ -5,6 +5,7 @@ package smartclash
 import (
 	"crypto/rand"
 	"errors"
+	"math"
 	"net"
 	"slices"
 	"strconv"
@@ -178,11 +179,14 @@ type plan struct {
 	byNode  map[string][]int
 	byID    map[string]int
 	order   []string
-	rules   []Rule
+	rules   map[string][]string
 }
 
 func compile(c config) *plan {
-	p := &plan{byNode: map[string][]int{}, byID: map[string]int{}, p: c.Preferences, groups: c.Groups, nodes: map[string]feed.Node{}, members: map[string][]string{}, sources: map[string]feed.Quota{}, rules: c.Rules}
+	p := &plan{byNode: map[string][]int{}, byID: map[string]int{}, p: c.Preferences, groups: c.Groups, nodes: map[string]feed.Node{}, members: map[string][]string{}, sources: map[string]feed.Quota{}, rules: make(map[string][]string, len(c.Rules))}
+	for _, rule := range c.Rules {
+		p.rules[rule.Site] = rule.Groups
+	}
 	for _, s := range c.Sources {
 		if s.Disabled {
 			continue
@@ -223,13 +227,15 @@ func compile(c config) *plan {
 	return p
 }
 func (p *plan) orderFor(host string) ([]string, string) {
-	order, match := p.order, ""
-	for _, r := range p.rules {
-		if len(r.Site) > len(match) && (host == r.Site || strings.HasSuffix(host, "."+r.Site)) {
-			order, match = r.Groups, r.Site
+	// Walk the host at label boundaries, most specific first. Never treat
+	// a partial label as a match (e.g. notexample.org vs example.org).
+	for len(p.rules) != 0 && host != "" {
+		if groups, ok := p.rules[host]; ok {
+			return groups, host
 		}
+		_, host, _ = strings.Cut(host, ".")
 	}
-	return order, match
+	return p.order, ""
 }
 
 type health struct {
@@ -277,13 +283,20 @@ type orderKey struct {
 	udp   bool
 }
 type rankCache struct {
-	rows  []rank
-	until int64
+	rows        []rank
+	from, until int64
+	good        int
 }
 
 type router struct {
-	epoch                   string
-	updates, healthVersion  uint64
+	epoch                  string
+	updates, healthVersion uint64
+	// One small, bounded journal for all live clients. Resetting a plan
+	// invalidates even a numerically in-range client cursor.
+	changedNodes            [128]string
+	healthFloor             uint64
+	expiryVersion           uint64
+	expiryFrom, expiryAt    int64
 	mu                      sync.Mutex
 	plan                    *plan
 	samples                 map[string]health // active target, also projected by the API
@@ -424,6 +437,8 @@ func (r *router) reset(p *plan) {
 	}
 	r.plan = p
 	r.healthVersion++
+	r.healthFloor = r.healthVersion
+	clear(r.changedNodes[:])
 	clear(r.streaks)
 	clear(r.cache)
 	clear(r.sites)
@@ -510,6 +525,11 @@ func (r *router) sample(id string, ms int, at int64) {
 	r.sampleResult(id, ms, at, "")
 }
 
+func (r *router) noteHealthChange(id string) {
+	r.healthVersion++
+	r.changedNodes[r.healthVersion%uint64(len(r.changedNodes))] = id
+}
+
 func (r *router) sampleResult(id string, ms int, at int64, reason string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -527,7 +547,7 @@ func (r *router) sampleResult(id string, ms int, at int64, reason string) {
 		}
 	}
 	r.updates++
-	r.healthVersion++
+	r.noteHealthChange(id)
 	h.At = at
 	if ms <= 0 {
 		ms = 0
@@ -545,15 +565,35 @@ func (r *router) sampleResult(id string, ms int, at int64, reason string) {
 	h.summarize()
 	r.samples[id] = h
 	r.recheck(id, ms)
-	clear(r.cache)
+	r.invalidateNode(id)
+}
+
+// A node can be a member of several groups. Keep unrelated TCP/UDP
+// rankings warm while a background measurement batch is running.
+func (r *router) invalidateNode(id string) {
+	if len(r.cache) == 0 {
+		return
+	}
+	for _, i := range r.plan.byNode[id] {
+		gid := r.plan.groups[i].ID
+		delete(r.cache, orderKey{gid, false})
+		delete(r.cache, orderKey{gid, true})
+	}
 }
 func (r *router) ranks(g Group, udp bool, now int64) []rank {
+	return r.ranking(g, udp, now).rows
+}
+
+func (r *router) ranking(g Group, udp bool, now int64) rankCache {
 	k := orderKey{g.ID, udp}
-	if c, ok := r.cache[k]; ok && c.until > now {
-		return c.rows
+	if c, ok := r.cache[k]; ok && now >= c.from && now < c.until {
+		return c
 	}
 	rows := make([]rank, 0, len(r.plan.members[g.ID]))
-	until := now + 2
+	// Samples, quotas and policy changes invalidate the cache directly.
+	// Only avoidance and sample ageing can change an otherwise idle group.
+	until := int64(math.MaxInt64)
+	good := 0
 	ttl := r.plan.freshness()
 	for i, id := range r.plan.members[g.ID] {
 		n := r.plan.nodes[id]
@@ -600,18 +640,24 @@ func (r *router) ranks(g Group, udp bool, now int64) []rank {
 		}
 		if !fresh {
 			cost = 20000 + i
+		} else if cost < 10000 {
+			good++
 		}
 		rows = append(rows, rank{id, cost, fresh})
 	}
 	slices.SortStableFunc(rows, func(a, b rank) int { return a.cost - b.cost })
-	r.cache[k] = rankCache{rows, until}
-	return rows
+	c := rankCache{rows: rows, from: now, until: until, good: good}
+	r.cache[k] = c
+	return c
 }
 
 // expiry returns the next moment at which a visible pin, avoid, or fresh
 // sample changes meaning. Including it in the polling stamp prevents clients
 // from receiving a permanent unchanged response after a timer expires.
 func (r *router) expiry(now int64) int64 {
+	if r.expiryFrom != 0 && r.expiryVersion == r.healthVersion && now >= r.expiryFrom && (r.expiryAt == 0 || now < r.expiryAt) {
+		return r.expiryAt
+	}
 	var next int64
 	consider := func(at int64) {
 		if at > now && (next == 0 || at < next) {
@@ -626,14 +672,14 @@ func (r *router) expiry(now int64) int64 {
 			consider(h.At + ttl + 1)
 		}
 	}
+	r.expiryVersion, r.expiryFrom, r.expiryAt = r.healthVersion, now, next
 	return next
 }
 
-func domain(address string) string {
-	h, _ := destination(address)
-	return h
-}
 func destination(address string) (string, string) {
+	if address == "" {
+		return "", ""
+	}
 	h, port, e := net.SplitHostPort(address)
 	if e != nil {
 		h = address
@@ -648,9 +694,8 @@ type decision struct {
 	Rule  string `json:"rule"`
 }
 
-func faultPrefix(network, address string) string {
-	_, port, _ := net.SplitHostPort(address)
-	return network + "|" + domain(address) + "|" + port + "|"
+func faultPrefix(network, host, port string) string {
+	return network + "|" + host + "|" + port + "|"
 }
 func (r *router) choose(network, address string) (decision, []string) {
 	r.mu.Lock()
@@ -658,7 +703,7 @@ func (r *router) choose(network, address string) (decision, []string) {
 	return r.chooseLocked(network, address, time.Now().Unix())
 }
 func (r *router) chooseLocked(network, address string, now int64) (decision, []string) {
-	host := domain(address)
+	host, port := destination(address)
 	order, rule := r.plan.orderFor(host)
 	key := network + "|" + host
 	if rule != "" {
@@ -671,7 +716,7 @@ func (r *router) chooseLocked(network, address string, now int64) (decision, []s
 	d := decision{Rule: rule, Why: "暂无达标节点"}
 	prefix := ""
 	if len(r.faults) > 0 {
-		prefix = faultPrefix(network, address)
+		prefix = faultPrefix(network, host, port)
 	}
 	for _, gid := range order {
 		idx, ok := r.plan.byID[gid]
@@ -785,7 +830,7 @@ func (r *router) report(e gateway.Event) {
 		if len(r.faults) >= 2048 {
 			clear(r.faults)
 		}
-		r.faults[faultPrefix(e.Network, e.Address)+e.Node] = memory{e.Node, now + 45}
+		r.faults[faultPrefix(e.Network, host, port)+e.Node] = memory{e.Node, now + 45}
 	}
 	r.add(logEntry{
 		At: at.Unix(), AtMS: at.UnixMilli(), Site: host,

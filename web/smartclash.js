@@ -216,6 +216,7 @@ const smartClashDesk = (() => {
     data.groups ||= []
     data.rules ||= []
     data.sources ||= []
+    data.samples = Object.assign(Object.create(null), data.samples)
     nodes = new Map(data.sources.flatMap((s) => s.nodes.map((n) => [n.id, n])))
     selected = active()?.id || ''
     logCursor = d.eventsNext || (d.events || []).at(-1)?.seq || 0
@@ -226,44 +227,60 @@ const smartClashDesk = (() => {
     if (root && !document.hidden)
       timer = setTimeout(() => refresh(true), saving() || tab === 'paths' ? (data?.testing ? 3000 : 15000) : data?.testing ? 900 : 1500)
   }
+  const currentScope = () => (tab === 'rules' || tab === 'paths' ? 'settings' : tab)
+  const editing = () => dirty || !!q('dialog[open]')
+  function deferWhileEditing(snapshot) {
+    if (!data || !editing()) return false
+    if (snapshot.revision !== data.revision) toast('配置已在其他窗口修改，请关闭编辑器并刷新')
+    return true
+  }
   async function refresh(live = false) {
-    if (!root || polling || busy || demo || ((saving() || tab === 'paths') && document.hidden)) return
+    if (!root || polling || busy || demo || (live && document.hidden)) return
     const s = session,
       v = latest
-    const scope = ['rules', 'paths'].includes(tab) ? 'settings' : tab
-    const query = new URLSearchParams({ live: '1', since: data?.stamp || '' })
-    if (saving() || tab === 'paths') {
-      query.set('scope', scope)
-      query.set('delta', '1')
-      if (scope === 'trace') {
-        query.set('after', logCursor)
-        if (logEpoch) query.set('epoch', logEpoch)
-      }
-      if (scope === 'groups' && data?.healthStamp) query.set('health', data.healthStamp)
+    const scope = currentScope()
+    const checkOnly = !!data && editing()
+    const query = new URLSearchParams({ live: '1', since: data?.stamp || '', scope: checkOnly ? 'settings' : scope, delta: '1' })
+    if (data && !checkOnly) query.set('revision', data.revision)
+    if (!checkOnly && scope === 'trace') {
+      query.set('after', logCursor)
+      if (logEpoch) query.set('epoch', logEpoch)
+    }
+    if (!checkOnly && scope === 'groups' && data?.healthStamp) {
+      query.set('health', data.healthStamp)
+      query.set('patch', '1')
     }
     polling = true
     try {
-      const d = await call(null, live && data ? '?' + query : '')
-      if (s !== session || v !== latest || d.unchanged) return
-      if (data && (dirty || q('dialog[open]')) && d.revision !== data.revision) {
-        toast('配置已在其他窗口修改，请关闭编辑器并刷新')
-        return
-      }
+      const d = await call(null, (live || checkOnly) && data ? '?' + query : '')
+      if (s !== session || v !== latest || d.unchanged || (live && data && scope !== currentScope())) return
+      if (deferWhileEditing(d) || checkOnly) return
       if (!data || !live || d.revision !== data.revision) {
-        if (!d.sources || !d.groups) {
-          const fresh = await call()
-          if (s !== session || v !== latest) return
-          accept(fresh)
-        } else accept(d)
-        if (!dirty && !q('dialog[open]')) render()
+        const fresh = d.sources && d.groups ? d : await call()
+        // Legacy backends need a second GET. A dialog could open while it
+        // is pending, so never advance the revision behind an old form.
+        if (s !== session || v !== latest || deferWhileEditing(fresh)) return
+        accept(fresh)
+        render()
       } else {
         const next = { ...data, ...d, pinned: d.pinned, until: d.until }
-        if (d.eventsDelta) next.events = [...(data.events || []), ...(d.events || [])].slice(-160)
-        else if (d.eventsReset) next.events = d.events || []
+        if (d.samples) next.samples = Object.assign(Object.create(null), d.samples)
+        if (d.sampleChanges) {
+          Object.assign(next.samples, d.sampleChanges)
+          delete next.sampleChanges
+        }
+        if (d.eventsDelta) {
+          const count = Math.min(160, d.eventsCount ?? 160)
+          next.events = d.events?.length ? [...(data.events || []), ...d.events].slice(-count) : data.events
+        } else if (d.eventsReset) next.events = d.events || []
         if (d.eventsNext !== undefined) logCursor = d.eventsNext
         if (d.eventsEpoch !== undefined) logEpoch = d.eventsEpoch
-        const changed = data.stamp !== next.stamp || !next.stamp
-        const redrawNodes = !!d.samples || next.chosen?.node !== data.chosen?.node || next.pinned !== data.pinned
+        const changed = data.stamp !== next.stamp || !next.stamp || !!d.sampleChanges || !!d.samples || !!d.eventsReset
+        const countersOnly = data.enabled === next.enabled && data.running === next.running &&
+          data.testing === next.testing && data.progress === next.progress && data.total === next.total &&
+          data.chosen?.node === next.chosen?.node && data.chosen?.why === next.chosen?.why &&
+          data.exitRoute?.active === next.exitRoute?.active
+        const redrawNodes = !!d.samples || !!d.sampleChanges || next.chosen?.node !== data.chosen?.node || next.pinned !== data.pinned
         const redrawGroups = !!d.members || next.chosen?.group !== data.chosen?.group
         const routeChanged = data.exitRoute?.state !== next.exitRoute?.state
         data = next
@@ -271,22 +288,19 @@ const smartClashDesk = (() => {
           showExit()
           q('.sc-paths')?.refreshPath?.()
         }
-        if (changed && (dirty || q('dialog[open]'))) {
-          data.stamp = ''
-          return
-        }
         if (changed) {
           const warning = q('.sc-runtime-warning')
           if (warning) {
             warning.hidden = !data.warning
             warning.textContent = data.warning
           }
-          updateHeader()
+          if (countersOnly) updateMeter()
+          else updateHeader()
           if (tab === 'groups') {
             if (redrawGroups) paintRail()
             if (redrawNodes) paintNodes()
           }
-          if (tab === 'trace') paintLog()
+          if (tab === 'trace') paintLog(d.eventsDelta ? d.events || [] : null)
         }
       }
     } catch (e) {
@@ -301,7 +315,7 @@ const smartClashDesk = (() => {
     } finally {
       if (s === session) {
         polling = false
-        if (scope !== (['rules', 'paths'].includes(tab) ? 'settings' : tab)) refresh(true)
+        if (scope !== currentScope()) refresh(true)
         else schedule()
       }
     }
@@ -391,6 +405,19 @@ const smartClashDesk = (() => {
   function connectionStats() {
     const total = data.direct + data.proxied
     return `<div class="sc-meter" title="本次运行成功的连接，点击查看线路诊断"><button data-sc="tab" data-id="trace"><span>直连 <b>${data.direct}</b></span><span>代理 <b>${data.proxied}</b></span><i><em style="width:${total ? (100 * data.direct) / total : 0}%"></em>${total ? '<u></u>' : ''}</i></button></div>`
+  }
+  function updateMeter() {
+    const meter = q('.sc-meter')
+    if (!meter) return
+    const total = data.direct + data.proxied
+    const [direct, proxied] = meter.querySelectorAll('b')
+    if (direct.textContent === String(data.direct) && proxied.textContent === String(data.proxied)) return
+    direct.textContent = data.direct
+    proxied.textContent = data.proxied
+    const bar = meter.querySelector('i')
+    bar.querySelector('em').style.width = (total ? (100 * data.direct) / total : 0) + '%'
+    if (total && !bar.querySelector('u')) bar.append(document.createElement('u'))
+    if (!total) bar.querySelector('u')?.remove()
   }
   function updateHeader() {
     const h = q('.sc-header')
@@ -487,7 +514,10 @@ const smartClashDesk = (() => {
     if (!table) return
     const g = active(),
       match = search.trim().toLowerCase()
-    const list = (data.members[g.id] || [])
+    const members = data.members[g.id] || []
+    // The default view already has a stable order. Expand only visible rows.
+    const partial = !match && sort === 'original'
+    const list = (partial ? members.slice(0, limit) : members)
       .map((id) => nodes.get(id))
       .filter(
         (n) =>
@@ -498,6 +528,7 @@ const smartClashDesk = (() => {
               .toLowerCase()
               .includes(match)),
       )
+    const total = partial ? members.length : list.length
     const at = Math.floor(now())
     const stale = (h) => at - h.at > Math.max(180, data.preferences.interval * 6)
     const delay = (id) => {
@@ -533,10 +564,10 @@ const smartClashDesk = (() => {
  <button type="button" class="sc-lat ${state.endsWith('ms') ? (h.ms <= g.limit ? 'good' : 'slow') : h?.fails && !hold && !expired ? 'slow' : ''}" data-sc="single" title="${esc(probeInfo(h))} · 单独测速" aria-label="${esc(n.name + ' · ' + state + ' · 单独测速')}" ${attr(n.id)}>${esc(state)}</button>${ib('node', '节点操作', 'dots', attr(n.id))}</div>`
         })
         .join('') || no(match ? '没有匹配的节点' : '没有可用节点，检查订阅和组内筛选条件')
-    if (list.length > limit)
+    if (total > limit)
       table.insertAdjacentHTML(
         'beforeend',
-        btn('more', '继续显示 · 剩余 ' + (list.length - limit) + ' 个', 'down'),
+        btn('more', '继续显示 · 剩余 ' + (total - limit) + ' 个', 'down'),
       )
   }
   function sourcePage(p) {
@@ -998,9 +1029,14 @@ const smartClashDesk = (() => {
     if (e.source === 'tailscale') return 'Tailscale · ' + (e.device || '未识别设备')
     return '来源未知'
   }
-  function paintLog() {
+  function paintLog(appended = null) {
     const query = logQuery.trim().toLowerCase()
-    const events = data.events || []
+    const panel = q('#sc-log')
+    const stats = panel?.querySelector('.sc-stats')
+    // Unfiltered rows already in the DOM stay focused when new events arrive.
+    // Searches can lose matches on eviction, so evaluate the bounded history.
+    const prepend = appended && !query && stats && panel.querySelector('.sc-entry')
+    const events = prepend ? appended : data.events || []
     const rows = []
     for (let i = events.length - 1; i >= 0 && rows.length < 60; i--) {
       const e = events[i]
@@ -1020,7 +1056,16 @@ const smartClashDesk = (() => {
  <div class="sc-path"><span>${esc(source)}</span><small>${esc(node)}</small></div>
 </div>`)
     }
-    q('#sc-log').innerHTML =
+    if (prepend) {
+      const counts = [data.direct, data.proxied, data.failed]
+      stats.querySelectorAll('b').forEach((el, i) => { el.textContent = counts[i] })
+      if (rows.length) {
+        stats.insertAdjacentHTML('afterend', rows.join(''))
+        while (panel.childElementCount > 61) panel.lastElementChild.remove()
+      }
+      return
+    }
+    panel.innerHTML =
       `<div class="sc-stats"><span>直连成功 <b>${data.direct}</b></span><span>代理成功 <b>${data.proxied}</b></span><span>失败尝试 <b>${data.failed}</b></span></div>` +
       (rows.join('') || no(query ? '没有符合条件的记录' : '尚无事件，实际连接记录只保留在内存中。'))
   }
@@ -1207,11 +1252,10 @@ const smartClashDesk = (() => {
       if (tab === id) return
       const go = () => {
         close()
-        const pathsChanged = tab === 'paths' || id === 'paths'
         tab = id
         dirty = false
         render()
-        if (saving() || pathsChanged) refresh(true)
+        refresh(true)
       }
       if (dirty) return ask('放弃未保存的设置？', '离开后将恢复原来的设置。', '放弃', go)
       return go()

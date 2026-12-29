@@ -299,7 +299,7 @@ impl Desk {
                         self.index = pages::build_index(&payload);
                         self.filter = Default::default();
                     }
-                    self.d = payload;
+                    backend::apply_snapshot(&mut self.d, payload);
                     if self.dialog == Panel::None && !self.pending {
                         if let Some(raw) = self.initial_preview.take() {
                             self.import();

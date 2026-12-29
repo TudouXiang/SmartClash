@@ -49,7 +49,14 @@ func (r *publicResolver) resolve(ctx context.Context, host string) []netip.Addr 
 	}
 	r.mu.Lock()
 	result := r.entries[host]
-	if result == nil || (!result.until.IsZero() && !time.Now().Before(result.until)) {
+	// fetch publishes the immutable answer and deadline under the same
+	// lock. A cache hit needs no channel wait, including negative answers.
+	if result != nil && !result.until.IsZero() && time.Now().Before(result.until) {
+		ips := result.ips
+		r.mu.Unlock()
+		return ips
+	}
+	if result == nil || !result.until.IsZero() {
 		if r.entries == nil {
 			r.entries = make(map[string]*lookupResult)
 		}
